@@ -130,69 +130,91 @@ function stemSpanishWord(word: string): string {
     return w;
 }
 
-export async function getProducts(options?: { categoryId?: number; search?: string; perPage?: number }): Promise<Shoe[]> {
-    // Si hay búsqueda por texto, traemos el catálogo completo (cacheado) para buscar con soporte de plurales, acentos, categorías y atributos (color/talla)
+const CATALOG_REVALIDATE_SECONDS = 60;
+
+async function fetchAllPublishedProducts(categoryId?: number): Promise<Shoe[]> {
+    const baseParams = new URLSearchParams({
+        per_page: '100',
+        status: 'publish',
+        page: '1',
+    });
+    if (categoryId) {
+        baseParams.set('category', String(categoryId));
+    }
+
+    const firstRes = await wcFetch(`/products?${baseParams.toString()}`, {
+        next: { revalidate: CATALOG_REVALIDATE_SECONDS },
+    });
+    if (!firstRes) return [];
+
+    const firstPage: Shoe[] = await firstRes.json();
+    if (!Array.isArray(firstPage)) return [];
+
+    const totalPages = Math.min(20, Math.max(1, parseInt(firstRes.headers.get('x-wp-totalpages') || '1', 10) || 1));
+    if (totalPages === 1) {
+        return firstPage;
+    }
+
+    const remainingPages = await Promise.all(
+        Array.from({ length: totalPages - 1 }, (_, i) => {
+            const pageParams = new URLSearchParams(baseParams);
+            pageParams.set('page', String(i + 2));
+            return wcFetch(`/products?${pageParams.toString()}`, {
+                next: { revalidate: CATALOG_REVALIDATE_SECONDS },
+            }).then(async (res) => {
+                if (!res) return [] as Shoe[];
+                const data = await res.json();
+                return Array.isArray(data) ? (data as Shoe[]) : [];
+            });
+        })
+    );
+
+    return [firstPage, ...remainingPages].flat();
+}
+
+export async function getProducts(options?: { categoryId?: number; search?: string }): Promise<Shoe[]> {
+    const allProducts = await fetchAllPublishedProducts(options?.categoryId);
+
+    // Si hay búsqueda por texto, filtramos sobre el catálogo completo con soporte de plurales, acentos, categorías y atributos (color/talla)
     if (options?.search) {
-        const params = new URLSearchParams({ per_page: '100' });
-        if (options.categoryId) {
-            params.set('category', String(options.categoryId));
-        }
-
-        const res = await wcFetch(`/products?${params.toString()}`, {
-            next: { revalidate: 3600 },
-        });
-        if (!res) return [];
-        const allProducts: Shoe[] = await res.json();
-        if (!Array.isArray(allProducts)) return [];
-
         const rawTokens = normalizeText(options.search)
             .split(/\s+/)
             .filter((t) => t.length > 0 && t !== 'de' && t !== 'con' && t !== 'en');
         const stemmedTokens = rawTokens.map(stemSpanishWord);
 
-        return allProducts.filter((shoe) => {
-            const searchableParts = [
-                shoe.name,
-                shoe.slug,
-                shoe.description,
-                ...(shoe.categories?.map((c) => `${c.name} ${c.slug}`) || []),
-                ...(shoe.attributes?.map((a) => `${a.name} ${a.options.join(' ')}`) || []),
-            ];
-            const haystack = normalizeText(searchableParts.join(' '));
-            const haystackStemmed = haystack
-                .split(/[^a-z0-9]+/)
-                .filter(Boolean)
-                .map(stemSpanishWord)
-                .join(' ');
+        return allProducts
+            .filter((shoe) => {
+                const searchableParts = [
+                    shoe.name,
+                    shoe.slug,
+                    shoe.description,
+                    ...(shoe.categories?.map((c) => `${c.name} ${c.slug}`) || []),
+                    ...(shoe.attributes?.map((a) => `${a.name} ${a.options.join(' ')}`) || []),
+                ];
+                const haystack = normalizeText(searchableParts.join(' '));
+                const haystackStemmed = haystack
+                    .split(/[^a-z0-9]+/)
+                    .filter(Boolean)
+                    .map(stemSpanishWord)
+                    .join(' ');
 
-            return stemmedTokens.every(
-                (token, idx) =>
-                    haystack.includes(rawTokens[idx]) ||
-                    haystack.includes(token) ||
-                    haystackStemmed.includes(token)
-            );
-        }).map(maskProductUrls);
+                return stemmedTokens.every(
+                    (token, idx) =>
+                        haystack.includes(rawTokens[idx]) ||
+                        haystack.includes(token) ||
+                        haystackStemmed.includes(token)
+                );
+            })
+            .map(maskProductUrls);
     }
 
-    const params = new URLSearchParams({
-        per_page: String(options?.perPage || 24),
-    });
-    if (options?.categoryId) {
-        params.set('category', String(options.categoryId));
-    }
-
-    const res = await wcFetch(`/products?${params.toString()}`, {
-        next: { revalidate: 3600 },
-    });
-    if (!res) return [];
-    const data = await res.json();
-    return Array.isArray(data) ? data.map(maskProductUrls) : [];
+    return allProducts.map(maskProductUrls);
 }
 
 export async function getProductBySlug(slug: string): Promise<Shoe | null> {
     if (!slug) return null;
     const res = await wcFetch(`/products?slug=${encodeURIComponent(slug)}`, {
-        next: { revalidate: 3600 },
+        next: { revalidate: CATALOG_REVALIDATE_SECONDS },
     });
     if (!res) return null;
     const data = await res.json();
@@ -206,7 +228,7 @@ export async function getProductVariations(
 ): Promise<ShoeVariation[]> {
     const res = await wcFetch(
         `/products/${productId}/variations?per_page=50`,
-        options?.noStore ? { cache: 'no-store' } : { next: { revalidate: 3600 } }
+        options?.noStore ? { cache: 'no-store' } : { next: { revalidate: CATALOG_REVALIDATE_SECONDS } }
     );
     if (!res) return [];
     const data = await res.json();
@@ -215,7 +237,7 @@ export async function getProductVariations(
 
 export async function getCategories(): Promise<ProductCategory[]> {
     const res = await wcFetch(`/products/categories?per_page=50&hide_empty=false`, {
-        next: { revalidate: 60 },
+        next: { revalidate: CATALOG_REVALIDATE_SECONDS },
     });
     if (!res) return [];
     const data = await res.json();

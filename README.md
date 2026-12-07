@@ -38,6 +38,14 @@ WOOCOMMERCE_CONSUMER_KEY=tu_consumer_key
 WOOCOMMERCE_CONSUMER_SECRET=tu_consumer_secret
 # Secreto compartido con WordPress (wp-config.php: TACONES_CHECKOUT_SECRET) para firmar el checkout con HMAC-SHA256
 CHECKOUT_SIGNING_SECRET=genera_un_secreto_hex_de_64_caracteres
+# Módulo privado /caja (ventas Webpay + impresión de etiquetas de envío)
+CAJA_PASSWORD=tu_clave_privada_de_caja
+WOOCOMMERCE_POS_CONSUMER_KEY=tu_consumer_key_lectura_escritura
+WOOCOMMERCE_POS_CONSUMER_SECRET=tu_consumer_secret_lectura_escritura
+# Modo mantenimiento del frontend (true/false) + clave opcional para vista previa (?preview=CLAVE)
+MAINTENANCE_MODE=false
+MAINTENANCE_BYPASS_KEY=clave_opcional_para_vista_previa
+MAINTENANCE_MESSAGE=
 ```
 
 ### 2. Instalación y Ejecución
@@ -346,6 +354,79 @@ add_action('wp_head', function () {
     </style>
     <?php
 }, 99);
+
+// 4. Forzar etiqueta "Comuna" en vez de "Región" en compra y despacho (incluye el JS country-select de WooCommerce)
+add_filter('woocommerce_get_country_locale', function ($locale) {
+    if (!isset($locale['CL'])) {
+        $locale['CL'] = [];
+    }
+    $locale['CL']['state'] = array_merge($locale['CL']['state'] ?? [], [
+        'label'       => 'Comuna',
+        'placeholder' => 'Seleccione una Comuna',
+        'required'    => true,
+    ]);
+    return $locale;
+}, 999);
+
+add_filter('woocommerce_default_address_fields', function ($fields) {
+    if (isset($fields['state'])) {
+        $fields['state']['label']       = 'Comuna';
+        $fields['state']['placeholder'] = 'Seleccione una Comuna';
+    }
+    return $fields;
+}, 999);
+
+add_filter('woocommerce_checkout_fields', function ($fields) {
+    foreach (['billing', 'shipping'] as $section) {
+        if (isset($fields[$section][$section . '_state'])) {
+            $fields[$section][$section . '_state']['label']       = 'Comuna';
+            $fields[$section][$section . '_state']['placeholder'] = 'Seleccione una Comuna';
+        }
+    }
+    return $fields;
+}, 999);
+
+// 5. Revalidación instantánea de Next.js al editar productos, variaciones, stock o categorías en WooCommerce
+function tacones_trigger_frontend_revalidate($product_id = 0) {
+    if (!defined('TACONES_CHECKOUT_SECRET') || TACONES_CHECKOUT_SECRET === '') {
+        return;
+    }
+
+    $slug = '';
+    if ($product_id) {
+        $product = wc_get_product($product_id);
+        if ($product) {
+            if ($product->is_type('variation')) {
+                $parent = wc_get_product($product->get_parent_id());
+                $slug   = $parent ? $parent->get_slug() : '';
+            } else {
+                $slug = $product->get_slug();
+            }
+        }
+    }
+
+    wp_remote_post('https://taconesonline.cl/api/revalidate', [
+        'timeout'  => 2,
+        'blocking' => false,
+        'headers'  => [
+            'Content-Type'        => 'application/json',
+            'x-revalidate-secret' => TACONES_CHECKOUT_SECRET,
+        ],
+        'body'     => wp_json_encode(['slug' => $slug]),
+    ]);
+}
+
+add_action('woocommerce_new_product', 'tacones_trigger_frontend_revalidate', 20, 1);
+add_action('woocommerce_update_product', 'tacones_trigger_frontend_revalidate', 20, 1);
+add_action('woocommerce_update_product_variation', 'tacones_trigger_frontend_revalidate', 20, 1);
+add_action('woocommerce_product_set_stock', function ($product) {
+    if ($product && method_exists($product, 'get_id')) {
+        tacones_trigger_frontend_revalidate($product->get_id());
+    }
+}, 20, 1);
+add_action('edited_product_cat', function () {
+    tacones_trigger_frontend_revalidate(0);
+}, 20);
 ```
 
 ---

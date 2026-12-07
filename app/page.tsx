@@ -40,26 +40,16 @@ async function ProductGrid({ searchParams }: { searchParams: SearchParamsPromise
   return (
     <>
       {!isFiltering && (
-        <div className="relative w-full h-[60vh] bg-gray-900 flex items-center justify-center">
+        <div className="w-full bg-white">
           <Image
             src="/image_7edb7d.jpg"
-            alt="Nueva Colección"
-            fill
+            alt="Tacones.cl — El toque perfecto para cada look"
+            width={1893}
+            height={716}
             sizes="100vw"
-            className="object-cover opacity-80"
+            className="w-full h-auto block"
             preload
           />
-          <div className="relative z-10 text-center px-4">
-            <h1 className="text-5xl md:text-7xl font-bold text-white mb-6 tracking-tight drop-shadow-lg">
-              NUEVA COLECCIÓN
-            </h1>
-            <a
-              href="#catalogo"
-              className="inline-block bg-pink-600 text-white px-10 py-4 text-lg font-bold uppercase tracking-widest hover:bg-pink-700 transition-colors"
-            >
-              Comprar Ahora
-            </a>
-          </div>
         </div>
       )}
 
