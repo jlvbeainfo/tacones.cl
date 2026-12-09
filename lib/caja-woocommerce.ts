@@ -899,6 +899,7 @@ export async function createCajaOrder(
         };
     }
 
+    const trimmedEmail = payload.customer.email?.trim() || '';
     const billing: CajaOrderAddress = {
         first_name: payload.customer.firstName || 'Cliente',
         last_name: payload.customer.lastName || 'Caja',
@@ -907,7 +908,7 @@ export async function createCajaOrder(
         city: payload.customer.city || '',
         state: payload.customer.state || '',
         country: 'CL',
-        email: payload.customer.email || '',
+        ...(trimmedEmail ? { email: trimmedEmail } : {}),
         phone: payload.customer.phone || '',
     };
 
@@ -975,7 +976,8 @@ export async function createCajaOrder(
 
     const data = await res.json().catch(() => null);
     if (!res.ok) {
-        const msg = data?.message || `Error WooCommerce (${res.status})`;
+        const paramDetails = data?.data?.params ? ` (${JSON.stringify(data.data.params)})` : '';
+        const msg = (data?.message || `Error WooCommerce (${res.status})`) + paramDetails;
         return { error: msg, status: res.status };
     }
 
