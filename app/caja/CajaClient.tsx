@@ -3,6 +3,10 @@
 import Image from 'next/image';
 import { useCallback, useEffect, useState } from 'react';
 import type { CajaOrder, CajaProductItem, CajaVariationItem } from '@/lib/caja-woocommerce';
+import { formatChileanRut, isValidChileanRut, resolveComunaName } from '@/lib/chile-comunas';
+import { ComunaSelect } from './ComunaSelect';
+import { InventoryTab } from './InventoryTab';
+import { ReportsTab } from './ReportsTab';
 import { ShippingLabelModal } from './ShippingLabelModal';
 
 interface CajaClientProps {
@@ -25,36 +29,6 @@ interface PosCartItem {
     maxStock: number;
     image: string;
 }
-
-const CHILE_REGIONS = [
-    'Región Metropolitana',
-    'Valparaíso',
-    'Biobío',
-    'O’Higgins',
-    'Maule',
-    'Coquimbo',
-    'La Araucanía',
-    'Los Lagos',
-    'Antofagasta',
-    'Atacama',
-    'Ñuble',
-    'Los Ríos',
-    'Tarapacá',
-    'Arica y Parinacota',
-    'Aysén',
-    'Magallanes',
-];
-
-const COURIERS = [
-    'Despacho Propio',
-    'Starken',
-    'Chilexpress',
-    'Blue Express',
-    'Correos de Chile',
-    'Retiro en Tienda',
-];
-
-const SHIPPING_PRESETS = [0, 3500, 5000];
 
 const STATUS_BADGES: Record<string, { label: string; cls: string }> = {
     processing: { label: 'Por despachar', cls: 'bg-blue-100 text-blue-800' },
@@ -83,7 +57,7 @@ export function CajaClient({
     const [loginError, setLoginError] = useState<string | null>(null);
     const [loginLoading, setLoginLoading] = useState(false);
 
-    const [activeTab, setActiveTab] = useState<'sale' | 'orders'>('sale');
+    const [activeTab, setActiveTab] = useState<'sale' | 'orders' | 'inventory' | 'reports'>('sale');
     const [dryRun, setDryRun] = useState(isDev && !initialHasWriteKey);
 
     // Productos (Pestaña Nueva Venta)
@@ -94,35 +68,32 @@ export function CajaClient({
     const [variationsCache, setVariationsCache] = useState<Record<number, CajaVariationItem[]>>({});
     const [loadingVariationsId, setLoadingVariationsId] = useState<number | null>(null);
 
-    // Carrito POS + Envío + Cliente
+    // Carrito POS + Cliente
     const [posCart, setPosCart] = useState<PosCartItem[]>([]);
-    const [shippingCost, setShippingCost] = useState<number>(3500);
-    const [courier, setCourier] = useState<string>('Despacho Propio');
-    const [paymentNote, setPaymentNote] = useState<string>('');
-    const [orderStatus, setOrderStatus] = useState<'processing' | 'completed'>('processing');
     const [customerNote, setCustomerNote] = useState<string>('');
     const [customer, setCustomer] = useState({
         firstName: '',
         lastName: '',
         rut: '',
         phone: '',
-        email: '',
         address1: '',
         address2: '',
         city: '',
-        state: 'Región Metropolitana',
+        comunaCode: '',
     });
 
     const [submittingSale, setSubmittingSale] = useState(false);
     const [saleError, setSaleError] = useState<string | null>(null);
     const [createdOrder, setCreatedOrder] = useState<{ order: CajaOrder; simulated: boolean } | null>(null);
 
-    // Pedidos y Etiquetas
+    // Pedidos y Etiquetas (incluye selección múltiple para impresión por lote)
     const [orders, setOrders] = useState<CajaOrder[]>([]);
     const [loadingOrders, setLoadingOrders] = useState(false);
     const [orderSearch, setOrderSearch] = useState('');
     const [orderStatusFilter, setOrderStatusFilter] = useState('any');
-    const [labelOrder, setLabelOrder] = useState<CajaOrder | null>(null);
+    const [selectedOrderIds, setSelectedOrderIds] = useState<number[]>([]);
+    const [labelOrders, setLabelOrders] = useState<CajaOrder[] | null>(null);
+    const [updatingOrders, setUpdatingOrders] = useState(false);
 
     const fetchProducts = useCallback(async (query?: string) => {
         setLoadingProducts(true);
@@ -266,7 +237,6 @@ export function CajaClient({
     };
 
     const productsSubtotal = posCart.reduce((acc, i) => acc + i.unitPrice * i.quantity, 0);
-    const grandTotal = productsSubtotal + (Number(shippingCost) || 0);
 
     const handleSubmitSale = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -289,13 +259,23 @@ export function CajaClient({
                         size: i.size,
                         unitPrice: i.unitPrice,
                     })),
-                    shippingCost: Math.max(0, Math.round(Number(shippingCost) || 0)),
-                    shippingTitle: shippingCost > 0 ? `${courier} (Envío adicional)` : courier,
-                    courier,
-                    paymentNote,
+                    shippingCost: 0,
+                    shippingTitle: '',
+                    courier: 'Despacho Propio',
+                    paymentNote: '',
                     customerNote,
-                    status: orderStatus,
-                    customer,
+                    status: 'processing',
+                    customer: {
+                        firstName: customer.firstName,
+                        lastName: customer.lastName,
+                        rut: customer.rut,
+                        phone: customer.phone,
+                        email: '',
+                        address1: customer.address1,
+                        address2: customer.address2,
+                        city: customer.city,
+                        state: customer.comunaCode,
+                    },
                     dryRun: isDev && dryRun,
                 }),
             });
@@ -308,7 +288,6 @@ export function CajaClient({
 
             setCreatedOrder({ order: data.order, simulated: Boolean(data.simulated) });
             setPosCart([]);
-            setPaymentNote('');
             setCustomerNote('');
 
             // Refrescar pedidos y limpiar caché de variaciones para ver el stock actualizado
@@ -324,6 +303,32 @@ export function CajaClient({
             setSubmittingSale(false);
         }
     };
+
+    const toggleOrderSelection = (id: number) => {
+        setSelectedOrderIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    };
+
+    const handleMarkOrdersCompleted = async (orderIds: number[]) => {
+        if (orderIds.length === 0 || updatingOrders) return;
+        setUpdatingOrders(true);
+        try {
+            await Promise.all(
+                orderIds.map((id) =>
+                    fetch(`/api/caja/orders/${id}`, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ status: 'completed' }),
+                    })
+                )
+            );
+            setSelectedOrderIds((prev) => prev.filter((id) => !orderIds.includes(id)));
+            await fetchOrders(orderSearch, orderStatusFilter);
+        } finally {
+            setUpdatingOrders(false);
+        }
+    };
+
+    const selectedOrdersList = orders.filter((o) => selectedOrderIds.includes(o.id));
 
     // Pantalla de acceso
     if (!authenticated) {
@@ -408,6 +413,28 @@ export function CajaClient({
                     >
                         Pedidos y Etiquetas ({orders.length})
                     </button>
+                    <button
+                        type="button"
+                        onClick={() => setActiveTab('inventory')}
+                        className={`px-4 py-2 text-xs font-bold uppercase tracking-wider rounded transition-colors ${
+                            activeTab === 'inventory'
+                                ? 'bg-pink-600 text-white'
+                                : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                        }`}
+                    >
+                        Inventario
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => setActiveTab('reports')}
+                        className={`px-4 py-2 text-xs font-bold uppercase tracking-wider rounded transition-colors ${
+                            activeTab === 'reports'
+                                ? 'bg-pink-600 text-white'
+                                : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                        }`}
+                    >
+                        Reportes
+                    </button>
                 </div>
 
                 <div className="flex items-center gap-3 flex-wrap">
@@ -460,7 +487,7 @@ export function CajaClient({
                     <div className="flex items-center gap-3">
                         <button
                             type="button"
-                            onClick={() => setLabelOrder(createdOrder.order)}
+                            onClick={() => setLabelOrders([createdOrder.order])}
                             className="bg-gray-900 hover:bg-pink-600 text-white font-bold text-xs uppercase tracking-wider px-5 py-2.5 rounded transition-colors"
                         >
                             Imprimir Etiqueta de Envío
@@ -691,104 +718,10 @@ export function CajaClient({
                             )}
                         </div>
 
-                        {/* Adicional de envío + Pago Webpay */}
-                        <div className="bg-white border border-gray-200 p-5 space-y-4">
-                            <h2 className="text-xs font-black uppercase tracking-widest text-gray-700 border-b pb-2">
-                                2. Pago Webpay y Adicional de Envío
-                            </h2>
-
-                            <div className="bg-pink-50 border border-pink-200 px-3 py-2 text-xs text-pink-900 font-semibold flex items-center justify-between">
-                                <span>Medio de pago: Transbank Webpay</span>
-                                <span className="uppercase text-[10px] bg-pink-600 text-white px-2 py-0.5 rounded">
-                                    Único medio
-                                </span>
-                            </div>
-
-                            <div>
-                                <label className="block text-xs font-bold uppercase text-gray-700 mb-1.5">
-                                    Adicional de envío (CLP)
-                                </label>
-                                <div className="flex flex-wrap gap-1.5 mb-2">
-                                    {SHIPPING_PRESETS.map((amount) => (
-                                        <button
-                                            key={amount}
-                                            type="button"
-                                            onClick={() => setShippingCost(amount)}
-                                            className={`px-2.5 py-1 text-xs font-bold border rounded ${
-                                                shippingCost === amount
-                                                    ? 'bg-gray-900 text-white border-gray-900'
-                                                    : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-                                            }`}
-                                        >
-                                            {amount === 0 ? '$0 (Sin envío)' : formatCLP(amount)}
-                                        </button>
-                                    ))}
-                                </div>
-                                <input
-                                    type="number"
-                                    min={0}
-                                    step={100}
-                                    value={shippingCost}
-                                    onChange={(e) => setShippingCost(Math.max(0, parseInt(e.target.value, 10) || 0))}
-                                    className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-bold"
-                                />
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-3">
-                                <div>
-                                    <label htmlFor="sale-courier" className="block text-xs font-bold uppercase text-gray-700 mb-1">
-                                        Courier / Entrega
-                                    </label>
-                                    <select
-                                        id="sale-courier"
-                                        value={courier}
-                                        onChange={(e) => setCourier(e.target.value)}
-                                        className="w-full border border-gray-300 rounded px-2.5 py-2 text-xs font-medium"
-                                    >
-                                        {COURIERS.map((c) => (
-                                            <option key={c} value={c}>
-                                                {c}
-                                            </option>
-                                        ))}
-                                    </select>
-                                </div>
-                                <div>
-                                    <label htmlFor="sale-status" className="block text-xs font-bold uppercase text-gray-700 mb-1">
-                                        Estado pedido
-                                    </label>
-                                    <select
-                                        id="sale-status"
-                                        value={orderStatus}
-                                        onChange={(e) =>
-                                            setOrderStatus(e.target.value === 'completed' ? 'completed' : 'processing')
-                                        }
-                                        className="w-full border border-gray-300 rounded px-2.5 py-2 text-xs font-medium"
-                                    >
-                                        <option value="processing">Por despachar</option>
-                                        <option value="completed">Completado (Entregado)</option>
-                                    </select>
-                                </div>
-                            </div>
-
-                            <div>
-                                <label htmlFor="payment-ref" className="block text-xs font-bold uppercase text-gray-700 mb-1">
-                                    Código operación / referencia Webpay (opcional)
-                                </label>
-                                <input
-                                    id="payment-ref"
-                                    type="text"
-                                    value={paymentNote}
-                                    onChange={(e) => setPaymentNote(e.target.value)}
-                                    placeholder="Ej: Cod. Aut. 123456"
-                                    className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
-                                />
-                            </div>
-                        </div>
-
                         {/* Datos del cliente para el pedido y etiqueta */}
                         <div className="bg-white border border-gray-200 p-5 space-y-3">
                             <h2 className="text-xs font-black uppercase tracking-widest text-gray-700 border-b pb-2">
-                                3. Datos del Cliente (para Etiqueta de Envío)
+                                2. Datos del Cliente (para Etiqueta de Envío)
                             </h2>
 
                             <div className="grid grid-cols-2 gap-2.5">
@@ -811,29 +744,44 @@ export function CajaClient({
                             </div>
 
                             <div className="grid grid-cols-2 gap-2.5">
-                                <input
-                                    type="text"
-                                    placeholder="RUT (ej: 12.345.678-9)"
-                                    value={customer.rut}
-                                    onChange={(e) => setCustomer((c) => ({ ...c, rut: e.target.value }))}
-                                    className="border border-gray-300 rounded px-3 py-2 text-sm"
-                                />
+                                <div>
+                                    <input
+                                        type="text"
+                                        inputMode="text"
+                                        maxLength={12}
+                                        placeholder="RUT (ej: 12.345.678-9)"
+                                        value={customer.rut}
+                                        onChange={(e) =>
+                                            setCustomer((c) => ({ ...c, rut: formatChileanRut(e.target.value) }))
+                                        }
+                                        className={`w-full border rounded px-3 py-2 text-sm ${
+                                            customer.rut.replace(/[^0-9kK]/g, '').length >= 8
+                                                ? isValidChileanRut(customer.rut)
+                                                    ? 'border-green-500'
+                                                    : 'border-amber-500'
+                                                : 'border-gray-300'
+                                        }`}
+                                    />
+                                    {customer.rut.replace(/[^0-9kK]/g, '').length >= 8 && (
+                                        <p
+                                            className={`text-[10px] font-bold mt-0.5 ${
+                                                isValidChileanRut(customer.rut) ? 'text-green-600' : 'text-amber-600'
+                                            }`}
+                                        >
+                                            {isValidChileanRut(customer.rut)
+                                                ? '✓ RUT válido'
+                                                : 'Revisa el dígito verificador'}
+                                        </p>
+                                    )}
+                                </div>
                                 <input
                                     type="tel"
                                     placeholder="Teléfono (+56 9 ...)"
                                     value={customer.phone}
                                     onChange={(e) => setCustomer((c) => ({ ...c, phone: e.target.value }))}
-                                    className="border border-gray-300 rounded px-3 py-2 text-sm"
+                                    className="border border-gray-300 rounded px-3 py-2 text-sm self-start"
                                 />
                             </div>
-
-                            <input
-                                type="email"
-                                placeholder="Correo electrónico (opcional)"
-                                value={customer.email}
-                                onChange={(e) => setCustomer((c) => ({ ...c, email: e.target.value }))}
-                                className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
-                            />
 
                             <div className="grid grid-cols-3 gap-2.5">
                                 <input
@@ -852,26 +800,16 @@ export function CajaClient({
                                 />
                             </div>
 
-                            <div className="grid grid-cols-2 gap-2.5">
-                                <input
-                                    type="text"
-                                    placeholder="Comuna / Ciudad"
-                                    value={customer.city}
-                                    onChange={(e) => setCustomer((c) => ({ ...c, city: e.target.value }))}
-                                    className="border border-gray-300 rounded px-3 py-2 text-sm"
-                                />
-                                <select
-                                    value={customer.state}
-                                    onChange={(e) => setCustomer((c) => ({ ...c, state: e.target.value }))}
-                                    className="border border-gray-300 rounded px-2.5 py-2 text-sm"
-                                >
-                                    {CHILE_REGIONS.map((r) => (
-                                        <option key={r} value={r}>
-                                            {r}
-                                        </option>
-                                    ))}
-                                </select>
-                            </div>
+                            <ComunaSelect
+                                value={customer.comunaCode}
+                                onChange={(comuna) =>
+                                    setCustomer((c) => ({
+                                        ...c,
+                                        comunaCode: comuna?.code || '',
+                                        city: comuna?.name || '',
+                                    }))
+                                }
+                            />
 
                             <input
                                 type="text"
@@ -884,17 +822,9 @@ export function CajaClient({
 
                         {/* Totales y botón confirmar */}
                         <div className="bg-gray-900 text-white p-5 space-y-2">
-                            <div className="flex justify-between text-xs text-gray-300">
-                                <span>Subtotal productos</span>
-                                <span>{formatCLP(productsSubtotal)}</span>
-                            </div>
-                            <div className="flex justify-between text-xs text-gray-300">
-                                <span>Adicional de envío</span>
-                                <span>{formatCLP(shippingCost)}</span>
-                            </div>
-                            <div className="flex justify-between text-xl font-black border-t border-gray-700 pt-2">
-                                <span>TOTAL WEBPAY</span>
-                                <span className="text-pink-400">{formatCLP(grandTotal)}</span>
+                            <div className="flex justify-between text-xl font-black">
+                                <span>TOTAL</span>
+                                <span className="text-pink-400">{formatCLP(productsSubtotal)}</span>
                             </div>
 
                             {saleError && (
@@ -910,22 +840,22 @@ export function CajaClient({
                                     ? 'Registrando...'
                                     : isDev && dryRun
                                     ? 'Simular Venta y Ver Etiqueta'
-                                    : 'Registrar Venta Webpay'}
+                                    : 'Registrar Venta'}
                             </button>
                         </div>
                     </form>
                 </div>
             )}
 
-            {/* PESTAÑA 2: PEDIDOS Y ETIQUETAS DE ENVÍO */}
+            {/* PESTAÑA 2: PEDIDOS Y ETIQUETAS DE ENVÍO (INDIVIDUAL Y POR LOTE) */}
             {activeTab === 'orders' && (
-                <section className="bg-white border border-gray-200 p-5">
+                <section className="bg-white border border-gray-200 p-5 space-y-4">
                     <form
                         onSubmit={(e) => {
                             e.preventDefault();
                             fetchOrders(orderSearch, orderStatusFilter);
                         }}
-                        className="flex flex-wrap gap-3 mb-5"
+                        className="flex flex-wrap gap-3"
                     >
                         <input
                             type="search"
@@ -957,6 +887,68 @@ export function CajaClient({
                         </button>
                     </form>
 
+                    {/* Barra de selección múltiple e impresión por lote */}
+                    {orders.length > 0 && (
+                        <div className="bg-gray-50 border border-gray-200 p-3 rounded flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-2 flex-wrap text-xs">
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        setSelectedOrderIds(
+                                            orders.filter((o) => o.status === 'processing').map((o) => o.id)
+                                        )
+                                    }
+                                    className="px-3 py-1.5 bg-white border border-gray-300 rounded font-bold hover:bg-gray-100"
+                                >
+                                    Seleccionar &quot;Por despachar&quot; (
+                                    {orders.filter((o) => o.status === 'processing').length})
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setSelectedOrderIds(orders.map((o) => o.id))}
+                                    className="px-3 py-1.5 bg-white border border-gray-300 rounded font-bold hover:bg-gray-100"
+                                >
+                                    Seleccionar todos
+                                </button>
+                                {selectedOrderIds.length > 0 && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setSelectedOrderIds([])}
+                                        className="px-2.5 py-1.5 text-gray-600 hover:text-red-600 font-bold"
+                                    >
+                                        Limpiar ({selectedOrderIds.length})
+                                    </button>
+                                )}
+                            </div>
+
+                            {selectedOrdersList.length > 0 && (
+                                <div className="flex items-center gap-2 flex-wrap">
+                                    <button
+                                        type="button"
+                                        onClick={() => setLabelOrders(selectedOrdersList)}
+                                        className="bg-pink-600 hover:bg-pink-700 text-white font-bold text-xs uppercase tracking-wider px-4 py-2 rounded transition-colors"
+                                    >
+                                        Imprimir {selectedOrdersList.length} Etiquetas en XP-420B
+                                    </button>
+                                    {hasWriteKey && (
+                                        <button
+                                            type="button"
+                                            disabled={updatingOrders}
+                                            onClick={() =>
+                                                handleMarkOrdersCompleted(selectedOrdersList.map((o) => o.id))
+                                            }
+                                            className="bg-green-600 hover:bg-green-700 disabled:bg-gray-400 text-white font-bold text-xs uppercase tracking-wider px-4 py-2 rounded transition-colors"
+                                        >
+                                            {updatingOrders
+                                                ? 'Actualizando...'
+                                                : `Marcar ${selectedOrdersList.length} Completados`}
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    )}
+
                     {loadingOrders ? (
                         <p className="text-center py-12 text-sm text-pink-600 font-bold uppercase animate-pulse">
                             Cargando pedidos...
@@ -973,44 +965,67 @@ export function CajaClient({
                                     cls: 'bg-gray-100 text-gray-700',
                                 };
                                 const addr = ord.shipping?.address_1 ? ord.shipping : ord.billing;
+                                const isSelected = selectedOrderIds.includes(ord.id);
                                 return (
                                     <div
                                         key={ord.id}
-                                        className="border border-gray-200 rounded p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 hover:border-pink-200 transition-colors"
+                                        className={`border rounded p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 transition-colors ${
+                                            isSelected
+                                                ? 'border-pink-500 bg-pink-50/40'
+                                                : 'border-gray-200 hover:border-pink-200'
+                                        }`}
                                     >
-                                        <div className="space-y-1">
-                                            <div className="flex items-center gap-2.5 flex-wrap">
-                                                <span className="font-black text-base text-gray-900">
-                                                    #{ord.number}
-                                                </span>
-                                                <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded uppercase ${badge.cls}`}>
-                                                    {badge.label}
-                                                </span>
-                                                <span className="text-xs text-gray-400">
-                                                    {new Date(ord.date_created).toLocaleString('es-CL', {
-                                                        day: '2-digit',
-                                                        month: '2-digit',
-                                                        year: 'numeric',
-                                                        hour: '2-digit',
-                                                        minute: '2-digit',
-                                                    })}
-                                                </span>
+                                        <div className="flex items-start gap-3">
+                                            <input
+                                                type="checkbox"
+                                                checked={isSelected}
+                                                onChange={() => toggleOrderSelection(ord.id)}
+                                                aria-label={`Seleccionar pedido #${ord.number}`}
+                                                className="mt-1 w-4 h-4 accent-pink-600 cursor-pointer flex-shrink-0"
+                                            />
+                                            <div className="space-y-1">
+                                                <div className="flex items-center gap-2.5 flex-wrap">
+                                                    <span className="font-black text-base text-gray-900">
+                                                        #{ord.number}
+                                                    </span>
+                                                    <span
+                                                        className={`text-[11px] font-bold px-2.5 py-0.5 rounded uppercase ${badge.cls}`}
+                                                    >
+                                                        {badge.label}
+                                                    </span>
+                                                    <span className="text-xs text-gray-400">
+                                                        {new Date(ord.date_created).toLocaleString('es-CL', {
+                                                            day: '2-digit',
+                                                            month: '2-digit',
+                                                            year: 'numeric',
+                                                            hour: '2-digit',
+                                                            minute: '2-digit',
+                                                        })}
+                                                    </span>
+                                                </div>
+                                                <p className="text-sm font-bold text-gray-800">
+                                                    {ord.billing.first_name} {ord.billing.last_name}
+                                                    {ord.rut ? ` · RUT ${ord.rut}` : ''}
+                                                    {ord.billing.phone ? ` · ${ord.billing.phone}` : ''}
+                                                </p>
+                                                <p className="text-xs text-gray-600">
+                                                    {Array.from(
+                                                        new Set(
+                                                            [
+                                                                addr.address_1,
+                                                                addr.address_2,
+                                                                addr.city,
+                                                                resolveComunaName(addr.state),
+                                                            ].filter(Boolean)
+                                                        )
+                                                    ).join(', ') || 'Sin dirección registrada'}
+                                                </p>
+                                                <p className="text-xs text-gray-500">
+                                                    {ord.line_items
+                                                        .map((li) => `${li.name} ×${li.quantity}`)
+                                                        .join(' | ')}
+                                                </p>
                                             </div>
-                                            <p className="text-sm font-bold text-gray-800">
-                                                {ord.billing.first_name} {ord.billing.last_name}
-                                                {ord.rut ? ` · RUT ${ord.rut}` : ''}
-                                                {ord.billing.phone ? ` · ${ord.billing.phone}` : ''}
-                                            </p>
-                                            <p className="text-xs text-gray-600">
-                                                {[addr.address_1, addr.address_2, addr.city, addr.state]
-                                                    .filter(Boolean)
-                                                    .join(', ') || 'Sin dirección registrada'}
-                                            </p>
-                                            <p className="text-xs text-gray-500">
-                                                {ord.line_items
-                                                    .map((li) => `${li.name} ×${li.quantity}`)
-                                                    .join(' | ')}
-                                            </p>
                                         </div>
 
                                         <div className="flex items-center md:flex-col md:items-end justify-between gap-2 flex-shrink-0">
@@ -1019,16 +1034,29 @@ export function CajaClient({
                                                     {formatCLP(ord.total)}
                                                 </p>
                                                 <p className="text-[11px] text-gray-500 mt-1">
-                                                    Envío: {formatCLP(ord.shipping_total)} · {ord.payment_method_title || 'Webpay'}
+                                                    Envío: {formatCLP(ord.shipping_total)} ·{' '}
+                                                    {ord.payment_method_title || 'Webpay'}
                                                 </p>
                                             </div>
-                                            <button
-                                                type="button"
-                                                onClick={() => setLabelOrder(ord)}
-                                                className="bg-gray-900 hover:bg-pink-600 text-white font-bold text-xs uppercase tracking-wider px-4 py-2.5 rounded transition-colors"
-                                            >
-                                                Imprimir Etiqueta
-                                            </button>
+                                            <div className="flex items-center gap-2">
+                                                {hasWriteKey && ord.status === 'processing' && (
+                                                    <button
+                                                        type="button"
+                                                        disabled={updatingOrders}
+                                                        onClick={() => handleMarkOrdersCompleted([ord.id])}
+                                                        className="border border-green-600 text-green-700 hover:bg-green-50 font-bold text-xs uppercase px-3 py-2 rounded transition-colors"
+                                                    >
+                                                        Completar
+                                                    </button>
+                                                )}
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setLabelOrders([ord])}
+                                                    className="bg-gray-900 hover:bg-pink-600 text-white font-bold text-xs uppercase tracking-wider px-4 py-2 rounded transition-colors"
+                                                >
+                                                    Etiqueta
+                                                </button>
+                                            </div>
                                         </div>
                                     </div>
                                 );
@@ -1038,8 +1066,33 @@ export function CajaClient({
                 </section>
             )}
 
-            {labelOrder && (
-                <ShippingLabelModal order={labelOrder} onClose={() => setLabelOrder(null)} />
+            {/* PESTAÑA 3: INVENTARIO COMPLETO DE WOOCOMMERCE */}
+            {activeTab === 'inventory' && (
+                <InventoryTab
+                    hasWriteKey={hasWriteKey}
+                    onUnauthorized={() => setAuthenticated(false)}
+                    onCatalogChanged={() => {
+                        setVariationsCache({});
+                        fetchProducts(productSearch);
+                    }}
+                />
+            )}
+
+            {/* PESTAÑA 4: REPORTES DE VENTAS */}
+            {activeTab === 'reports' && (
+                <ReportsTab onUnauthorized={() => setAuthenticated(false)} />
+            )}
+
+            {labelOrders && labelOrders.length > 0 && (
+                <ShippingLabelModal
+                    orders={labelOrders}
+                    onClose={() => setLabelOrders(null)}
+                    hasWriteKey={hasWriteKey}
+                    onMarkCompleted={async (ids) => {
+                        await handleMarkOrdersCompleted(ids);
+                        setLabelOrders(null);
+                    }}
+                />
             )}
         </main>
     );

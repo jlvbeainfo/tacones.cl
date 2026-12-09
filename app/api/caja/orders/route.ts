@@ -115,6 +115,7 @@ export async function POST(request: NextRequest) {
                 customer_note: customerNote,
                 rut: customer.rut,
                 courier: courier || shippingTitle,
+                source: 'caja',
                 billing: {
                     first_name: customer.firstName || 'Cliente',
                     last_name: customer.lastName || 'Prueba',

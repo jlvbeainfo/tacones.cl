@@ -2,10 +2,13 @@
 
 import { useState } from 'react';
 import type { CajaOrder } from '@/lib/caja-woocommerce';
+import { resolveComunaName } from '@/lib/chile-comunas';
 
 interface ShippingLabelModalProps {
-    order: CajaOrder;
+    orders: CajaOrder[];
     onClose: () => void;
+    onMarkCompleted?: (orderIds: number[]) => Promise<void>;
+    hasWriteKey?: boolean;
 }
 
 type LabelPreset = '100x150' | '100x100' | 'half-letter';
@@ -65,73 +68,187 @@ function escapeHtml(text: string): string {
         .replace(/'/g, '&#39;');
 }
 
-export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) {
+function getOrderDisplayFields(
+    order: CajaOrder,
+    courierOverride: string,
+    shippingModeOverride: string,
+    noteOverride: string | null
+) {
     const shippingAddr = order.shipping?.address_1 ? order.shipping : order.billing;
     const recipientName = `${shippingAddr.first_name || order.billing.first_name || ''} ${
         shippingAddr.last_name || order.billing.last_name || ''
     }`.trim();
     const phone = shippingAddr.phone || order.billing.phone || '';
     const email = order.billing.email || '';
-
-    const [preset, setPreset] = useState<LabelPreset>('100x150');
-    const [showProducts, setShowProducts] = useState(true);
-    const [courier, setCourier] = useState(order.courier || 'Despacho Propio');
-    const [shippingPaymentLabel, setShippingPaymentLabel] = useState(
-        Number(order.shipping_total) > 0 ? 'ENVÍO PAGADO' : 'POR PAGAR / RETIRO'
-    );
-    const [extraNote, setExtraNote] = useState(order.customer_note || '');
-
-    const spec = LABEL_PRESETS[preset];
     const totalUnits = order.line_items.reduce((sum, item) => sum + (item.quantity || 1), 0);
     const formattedDate = new Date(order.date_created).toLocaleDateString('es-CL', {
         day: '2-digit',
         month: '2-digit',
         year: 'numeric',
     });
-
     const addressLine = [shippingAddr.address_1 || 'Retiro / sin dirección', shippingAddr.address_2]
         .filter(Boolean)
         .join(', ');
-    const cityStateLine = [shippingAddr.city, shippingAddr.state].filter(Boolean).join(' — ') || 'Chile';
-    const shippingBadgeText =
-        Number(order.shipping_total) > 0 && shippingPaymentLabel === 'ENVÍO PAGADO'
-            ? `${shippingPaymentLabel} (${formatCLP(order.shipping_total)})`
-            : shippingPaymentLabel;
+    const resolvedCity = shippingAddr.city?.trim() || '';
+    const resolvedState = resolveComunaName(shippingAddr.state);
+    const cityStateLine =
+        Array.from(new Set([resolvedCity, resolvedState].filter(Boolean))).join(' — ') || 'Chile';
 
-    // Imprime desde un iframe aislado con @page exacto en mm para Xprinter XP-420B (203 DPI)
-    // Evita etiquetas en blanco adicionales, escalado incorrecto y tramado gris en térmica directa
+    const resolvedCourier = courierOverride || order.courier || 'Despacho Propio';
+    const resolvedShippingMode =
+        shippingModeOverride || (Number(order.shipping_total) > 0 ? 'ENVÍO PAGADO' : 'POR PAGAR / RETIRO');
+    const shippingBadgeText =
+        Number(order.shipping_total) > 0 && resolvedShippingMode === 'ENVÍO PAGADO'
+            ? `${resolvedShippingMode} (${formatCLP(order.shipping_total)})`
+            : resolvedShippingMode;
+    const resolvedNote = noteOverride !== null ? noteOverride : order.customer_note || '';
+
+    return {
+        recipientName,
+        phone,
+        email,
+        totalUnits,
+        formattedDate,
+        addressLine,
+        cityStateLine,
+        resolvedCourier,
+        shippingBadgeText,
+        resolvedNote,
+    };
+}
+
+export function ShippingLabelModal({
+    orders,
+    onClose,
+    onMarkCompleted,
+    hasWriteKey = false,
+}: ShippingLabelModalProps) {
+    const isBatch = orders.length > 1;
+    const [previewIndex, setPreviewIndex] = useState(0);
+    const safeIndex = Math.min(previewIndex, Math.max(0, orders.length - 1));
+    const currentOrder = orders[safeIndex];
+
+    const [preset, setPreset] = useState<LabelPreset>('100x150');
+    const [showProducts, setShowProducts] = useState(true);
+    const [courierOverride, setCourierOverride] = useState<string>(
+        isBatch ? '' : currentOrder?.courier || 'Despacho Propio'
+    );
+    const [shippingModeOverride, setShippingModeOverride] = useState<string>(
+        isBatch
+            ? ''
+            : Number(currentOrder?.shipping_total) > 0
+            ? 'ENVÍO PAGADO'
+            : 'POR PAGAR / RETIRO'
+    );
+    const [singleNote, setSingleNote] = useState<string>(isBatch ? '' : currentOrder?.customer_note || '');
+    const [markingDone, setMarkingDone] = useState(false);
+
+    if (!currentOrder) return null;
+
+    const spec = LABEL_PRESETS[preset];
+    const currentFields = getOrderDisplayFields(
+        currentOrder,
+        courierOverride,
+        shippingModeOverride,
+        isBatch ? null : singleNote
+    );
+
     const handlePrint = () => {
         const isThermal = preset !== 'half-letter';
         const pageSizeCss = isThermal ? `${spec.widthMm}mm ${spec.heightMm}mm` : 'letter portrait';
 
-        const productsHtml =
-            showProducts && order.line_items.length > 0
-                ? `<div class="box products">
-                    <div class="products-head">
-                        <span>CONTENIDO (${totalUnits} ${totalUnits === 1 ? 'PAR' : 'PARES'})</span>
-                        <span>CANT.</span>
-                    </div>
-                    <ul class="products-list">
-                        ${order.line_items
-                            .map(
-                                (item) =>
-                                    `<li>
-                                        <span class="prod-name">${escapeHtml(item.name)}${
-                                            item.sku ? ` [${escapeHtml(item.sku)}]` : ''
-                                        }</span>
-                                        <span class="prod-qty">x${item.quantity}</span>
-                                    </li>`
-                            )
-                            .join('')}
-                    </ul>
-                </div>`
-                : '';
+        const labelsHtml = orders
+            .map((ord) => {
+                const f = getOrderDisplayFields(
+                    ord,
+                    courierOverride,
+                    shippingModeOverride,
+                    isBatch ? null : singleNote
+                );
+
+                const productsHtml =
+                    showProducts && ord.line_items.length > 0
+                        ? `<div class="box products">
+                            <div class="products-head">
+                                <span>CONTENIDO (${f.totalUnits} ${f.totalUnits === 1 ? 'PAR' : 'PARES'})</span>
+                                <span>CANT.</span>
+                            </div>
+                            <ul class="products-list">
+                                ${ord.line_items
+                                    .map(
+                                        (item) =>
+                                            `<li>
+                                                <span class="prod-name">${escapeHtml(item.name)}${
+                                                    item.sku ? ` [${escapeHtml(item.sku)}]` : ''
+                                                }</span>
+                                                <span class="prod-qty">x${item.quantity}</span>
+                                            </li>`
+                                    )
+                                    .join('')}
+                            </ul>
+                        </div>`
+                        : '';
+
+                return `<div class="label">
+    <div class="frame">
+      <div>
+        <div class="header">
+          <div>
+            <p class="brand">TACONES.CL</p>
+            <p class="brand-sub">taconesonline.cl · +56 9 84693207</p>
+          </div>
+          <div class="order-meta">
+            <p class="order-num">PEDIDO #${escapeHtml(ord.number)}</p>
+            <p class="order-date">${escapeHtml(f.formattedDate)}</p>
+          </div>
+        </div>
+
+        <div class="banner">
+          <span>${escapeHtml(f.resolvedCourier)}</span>
+          <span>${escapeHtml(f.shippingBadgeText)}</span>
+        </div>
+
+        <div class="box">
+          <p class="section-title">DESTINATARIO</p>
+          <p class="recipient-name">${escapeHtml(f.recipientName || 'Sin nombre registrado')}</p>
+          ${ord.rut ? `<p class="contact-line">RUT: ${escapeHtml(ord.rut)}</p>` : ''}
+          ${f.phone ? `<p class="contact-line">TEL: ${escapeHtml(f.phone)}</p>` : ''}
+          ${!spec.compact && f.email ? `<p class="contact-line">EMAIL: ${escapeHtml(f.email)}</p>` : ''}
+
+          <div class="address-block">
+            <p class="address-label">DIRECCIÓN DE ENTREGA</p>
+            <p class="address-main">${escapeHtml(f.addressLine)}</p>
+            <p class="address-city">${escapeHtml(f.cityStateLine)}</p>
+          </div>
+
+          ${
+              f.resolvedNote.trim()
+                  ? `<div class="note-block">NOTA: ${escapeHtml(f.resolvedNote.trim())}</div>`
+                  : ''
+          }
+        </div>
+
+        ${productsHtml}
+      </div>
+
+      <div class="footer">
+        <div>
+          <p><strong>REMITENTE: TACONES.CL</strong></p>
+          <p>WhatsApp: +56 9 84693207</p>
+          ${!spec.compact ? `<p>ventas@taconesonline.cl</p>` : ''}
+        </div>
+        <div class="fragile">CALZADO · FRÁGIL</div>
+      </div>
+    </div>
+  </div>`;
+            })
+            .join('\n');
 
         const html = `<!DOCTYPE html>
 <html lang="es">
 <head>
 <meta charset="utf-8" />
-<title>Etiqueta Pedido #${escapeHtml(order.number)}</title>
+<title>${isBatch ? `Etiquetas (${orders.length} pedidos)` : `Etiqueta Pedido #${escapeHtml(currentOrder.number)}`}</title>
 <style>
   @page {
     size: ${pageSizeCss};
@@ -148,7 +265,6 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
     background: #ffffff;
     color: #000000;
     font-family: Arial, Helvetica, sans-serif;
-    ${isThermal ? `width: ${spec.widthMm}mm; height: ${spec.heightMm}mm; overflow: hidden;` : ''}
   }
   .label {
     width: ${spec.widthMm}mm;
@@ -160,6 +276,12 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
     overflow: hidden;
     background: #ffffff;
     color: #000000;
+    page-break-after: always;
+    break-after: page;
+  }
+  .label:last-child {
+    page-break-after: auto;
+    break-after: auto;
   }
   .frame {
     border: 0.7mm solid #000000;
@@ -189,20 +311,14 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
     font-weight: 700;
     margin: 1mm 0 0 0;
   }
-  .order-meta {
-    text-align: right;
-  }
+  .order-meta { text-align: right; }
   .order-num {
     font-size: ${spec.compact ? '11.5pt' : '13pt'};
     font-weight: 900;
     line-height: 1;
     margin: 0;
   }
-  .order-date {
-    font-size: 8pt;
-    font-weight: 700;
-    margin: 1mm 0 0 0;
-  }
+  .order-date { font-size: 8pt; font-weight: 700; margin: 1mm 0 0 0; }
   .banner {
     display: flex;
     justify-content: space-between;
@@ -278,10 +394,7 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
     font-weight: 700;
     line-height: 1.2;
   }
-  .products {
-    padding: ${spec.compact ? '1.4mm 2mm' : '2mm 2.5mm'};
-    margin-bottom: 1.5mm;
-  }
+  .products { padding: ${spec.compact ? '1.4mm 2mm' : '2mm 2.5mm'}; margin-bottom: 1.5mm; }
   .products-head {
     display: flex;
     justify-content: space-between;
@@ -291,11 +404,7 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
     padding-bottom: 0.8mm;
     margin-bottom: 1mm;
   }
-  .products-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
+  .products-list { list-style: none; margin: 0; padding: 0; }
   .products-list li {
     display: flex;
     justify-content: space-between;
@@ -305,10 +414,7 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
     line-height: 1.22;
     margin-bottom: 0.6mm;
   }
-  .prod-qty {
-    font-weight: 900;
-    white-space: nowrap;
-  }
+  .prod-qty { font-weight: 900; white-space: nowrap; }
   .footer {
     border-top: 0.5mm solid #000000;
     padding-top: 1.5mm;
@@ -320,9 +426,7 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
     font-weight: 700;
     line-height: 1.2;
   }
-  .footer p {
-    margin: 0;
-  }
+  .footer p { margin: 0; }
   .fragile {
     border: 0.45mm solid #000000;
     padding: 1mm 1.8mm;
@@ -335,58 +439,7 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
 </style>
 </head>
 <body>
-  <div class="label">
-    <div class="frame">
-      <div>
-        <div class="header">
-          <div>
-            <p class="brand">TACONES.CL</p>
-            <p class="brand-sub">taconesonline.cl · +56 9 84693207</p>
-          </div>
-          <div class="order-meta">
-            <p class="order-num">PEDIDO #${escapeHtml(order.number)}</p>
-            <p class="order-date">${escapeHtml(formattedDate)}</p>
-          </div>
-        </div>
-
-        <div class="banner">
-          <span>${escapeHtml(courier || 'ENVÍO')}</span>
-          <span>${escapeHtml(shippingBadgeText)}</span>
-        </div>
-
-        <div class="box">
-          <p class="section-title">DESTINATARIO</p>
-          <p class="recipient-name">${escapeHtml(recipientName || 'Sin nombre registrado')}</p>
-          ${order.rut ? `<p class="contact-line">RUT: ${escapeHtml(order.rut)}</p>` : ''}
-          ${phone ? `<p class="contact-line">TEL: ${escapeHtml(phone)}</p>` : ''}
-          ${!spec.compact && email ? `<p class="contact-line">EMAIL: ${escapeHtml(email)}</p>` : ''}
-
-          <div class="address-block">
-            <p class="address-label">DIRECCIÓN DE ENTREGA</p>
-            <p class="address-main">${escapeHtml(addressLine)}</p>
-            <p class="address-city">${escapeHtml(cityStateLine)}</p>
-          </div>
-
-          ${
-              extraNote.trim()
-                  ? `<div class="note-block">NOTA: ${escapeHtml(extraNote.trim())}</div>`
-                  : ''
-          }
-        </div>
-
-        ${productsHtml}
-      </div>
-
-      <div class="footer">
-        <div>
-          <p><strong>REMITENTE: TACONES.CL</strong></p>
-          <p>WhatsApp: +56 9 84693207</p>
-          ${!spec.compact ? `<p>ventas@taconesonline.cl</p>` : ''}
-        </div>
-        <div class="fragile">CALZADO · FRÁGIL</div>
-      </div>
-    </div>
-  </div>
+${labelsHtml}
 </body>
 </html>`;
 
@@ -431,6 +484,16 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
         setTimeout(triggerPrint, 150);
     };
 
+    const handleMarkAllCompleted = async () => {
+        if (!onMarkCompleted || markingDone) return;
+        setMarkingDone(true);
+        try {
+            await onMarkCompleted(orders.map((o) => o.id));
+        } finally {
+            setMarkingDone(false);
+        }
+    };
+
     return (
         <div className="fixed inset-0 z-[100] bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
             <div className="bg-white rounded-lg shadow-2xl max-w-5xl w-full overflow-hidden my-auto">
@@ -438,20 +501,38 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
                 <div className="bg-gray-900 text-white px-6 py-4 flex flex-wrap items-center justify-between gap-4">
                     <div>
                         <h2 className="font-bold uppercase tracking-wider text-sm">
-                            Etiqueta Térmica XP-420B — Pedido #{order.number}
+                            {isBatch
+                                ? `Impresión por Lote XP-420B — ${orders.length} Etiquetas`
+                                : `Etiqueta Térmica XP-420B — Pedido #${currentOrder.number}`}
                         </h2>
                         <p className="text-xs text-gray-300 mt-0.5">
-                            Calibrada en blanco/negro puro 203 DPI sin márgenes ni etiquetas en blanco.
+                            {isBatch
+                                ? 'Se imprimirán todas las etiquetas seguidas en una sola tanda sin hojas en blanco.'
+                                : 'Calibrada en blanco/negro puro 203 DPI sin márgenes ni etiquetas en blanco.'}
                         </p>
                     </div>
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-2.5 flex-wrap">
                         <button
                             type="button"
                             onClick={handlePrint}
                             className="bg-pink-600 hover:bg-pink-700 text-white font-bold text-xs uppercase tracking-wider px-5 py-2.5 rounded transition-colors"
                         >
-                            Imprimir en XP-420B
+                            {isBatch ? `Imprimir ${orders.length} Etiquetas` : 'Imprimir en XP-420B'}
                         </button>
+                        {onMarkCompleted && hasWriteKey && (
+                            <button
+                                type="button"
+                                disabled={markingDone}
+                                onClick={handleMarkAllCompleted}
+                                className="bg-green-600 hover:bg-green-700 disabled:bg-gray-500 text-white font-bold text-xs uppercase tracking-wider px-4 py-2.5 rounded transition-colors"
+                            >
+                                {markingDone
+                                    ? 'Actualizando...'
+                                    : isBatch
+                                    ? `Marcar ${orders.length} Completados`
+                                    : 'Marcar Completado'}
+                            </button>
+                        )}
                         <button
                             type="button"
                             onClick={onClose}
@@ -507,17 +588,18 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
                             </label>
                             <select
                                 id="label-courier"
-                                value={courier}
-                                onChange={(e) => setCourier(e.target.value)}
+                                value={courierOverride}
+                                onChange={(e) => setCourierOverride(e.target.value)}
                                 className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
                             >
+                                {isBatch && <option value="">Mantener courier de cada pedido</option>}
                                 {COURIER_OPTIONS.map((opt) => (
                                     <option key={opt} value={opt}>
                                         {opt}
                                     </option>
                                 ))}
-                                {!COURIER_OPTIONS.includes(courier) && courier && (
-                                    <option value={courier}>{courier}</option>
+                                {!COURIER_OPTIONS.includes(courierOverride) && courierOverride && (
+                                    <option value={courierOverride}>{courierOverride}</option>
                                 )}
                             </select>
                         </div>
@@ -528,29 +610,32 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
                             </label>
                             <select
                                 id="label-shipping-mode"
-                                value={shippingPaymentLabel}
-                                onChange={(e) => setShippingPaymentLabel(e.target.value)}
+                                value={shippingModeOverride}
+                                onChange={(e) => setShippingModeOverride(e.target.value)}
                                 className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
                             >
+                                {isBatch && <option value="">Automático según cada pedido</option>}
                                 <option value="ENVÍO PAGADO">ENVÍO PAGADO</option>
                                 <option value="POR PAGAR">POR PAGAR</option>
                                 <option value="RETIRO EN TIENDA">RETIRO EN TIENDA</option>
                             </select>
                         </div>
 
-                        <div>
-                            <label htmlFor="label-note" className="block text-xs font-bold uppercase text-gray-700 mb-1">
-                                Nota de entrega (editable)
-                            </label>
-                            <textarea
-                                id="label-note"
-                                rows={2}
-                                value={extraNote}
-                                onChange={(e) => setExtraNote(e.target.value)}
-                                placeholder="Ej: Dejar en conserjería, llamar al llegar..."
-                                className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
-                            />
-                        </div>
+                        {!isBatch && (
+                            <div>
+                                <label htmlFor="label-note" className="block text-xs font-bold uppercase text-gray-700 mb-1">
+                                    Nota de entrega (editable)
+                                </label>
+                                <textarea
+                                    id="label-note"
+                                    rows={2}
+                                    value={singleNote}
+                                    onChange={(e) => setSingleNote(e.target.value)}
+                                    placeholder="Ej: Dejar en conserjería, llamar al llegar..."
+                                    className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
+                                />
+                            </div>
+                        )}
 
                         <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer pt-1">
                             <input
@@ -570,8 +655,32 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
                         </div>
                     </div>
 
-                    {/* Vista previa a escala real en mm */}
-                    <div className="lg:col-span-8 flex justify-center items-start overflow-x-auto">
+                    {/* Vista previa a escala real en mm + navegador de lote */}
+                    <div className="lg:col-span-8 flex flex-col items-center gap-4 overflow-x-auto">
+                        {isBatch && (
+                            <div className="flex items-center gap-3 bg-white border border-gray-200 rounded px-4 py-2 text-xs font-bold">
+                                <button
+                                    type="button"
+                                    disabled={safeIndex === 0}
+                                    onClick={() => setPreviewIndex((i) => Math.max(0, i - 1))}
+                                    className="px-2.5 py-1 border border-gray-300 rounded disabled:opacity-40 hover:bg-gray-50"
+                                >
+                                    ← Anterior
+                                </button>
+                                <span className="text-gray-800 uppercase">
+                                    Vista previa {safeIndex + 1} de {orders.length} (Pedido #{currentOrder.number})
+                                </span>
+                                <button
+                                    type="button"
+                                    disabled={safeIndex >= orders.length - 1}
+                                    onClick={() => setPreviewIndex((i) => Math.min(orders.length - 1, i + 1))}
+                                    className="px-2.5 py-1 border border-gray-300 rounded disabled:opacity-40 hover:bg-gray-50"
+                                >
+                                    Siguiente →
+                                </button>
+                            </div>
+                        )}
+
                         <div
                             style={{ width: `${spec.widthMm}mm`, height: `${spec.heightMm}mm` }}
                             className="bg-white text-black p-[3mm] shadow-md flex-shrink-0 overflow-hidden"
@@ -580,7 +689,11 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
                                 <div>
                                     <div className="flex items-start justify-between border-b-2 border-black pb-2 mb-2.5">
                                         <div>
-                                            <p className={`${spec.compact ? 'text-base' : 'text-lg'} font-black tracking-wider uppercase leading-none`}>
+                                            <p
+                                                className={`${
+                                                    spec.compact ? 'text-base' : 'text-lg'
+                                                } font-black tracking-wider uppercase leading-none`}
+                                            >
                                                 TACONES.CL
                                             </p>
                                             <p className="text-[10px] font-bold mt-1">
@@ -588,67 +701,91 @@ export function ShippingLabelModal({ order, onClose }: ShippingLabelModalProps) 
                                             </p>
                                         </div>
                                         <div className="text-right">
-                                            <p className={`${spec.compact ? 'text-sm' : 'text-base'} font-black leading-none`}>
-                                                PEDIDO #{order.number}
+                                            <p
+                                                className={`${
+                                                    spec.compact ? 'text-sm' : 'text-base'
+                                                } font-black leading-none`}
+                                            >
+                                                PEDIDO #{currentOrder.number}
                                             </p>
-                                            <p className="text-[10px] font-bold mt-1">{formattedDate}</p>
+                                            <p className="text-[10px] font-bold mt-1">{currentFields.formattedDate}</p>
                                         </div>
                                     </div>
 
                                     <div className="flex items-center justify-between bg-black text-white px-2.5 py-1.5 mb-2.5 text-[11px] font-black uppercase tracking-wide">
-                                        <span>{courier || 'ENVÍO'}</span>
-                                        <span>{shippingBadgeText}</span>
+                                        <span>{currentFields.resolvedCourier}</span>
+                                        <span>{currentFields.shippingBadgeText}</span>
                                     </div>
 
                                     <div className="border-2 border-black p-2.5 mb-2.5">
                                         <p className="text-[10px] font-black uppercase tracking-wider border-b border-black pb-1 mb-1.5">
                                             DESTINATARIO
                                         </p>
-                                        <p className={`${spec.compact ? 'text-base' : 'text-lg'} font-black uppercase leading-tight`}>
-                                            {recipientName || 'Sin nombre registrado'}
+                                        <p
+                                            className={`${
+                                                spec.compact ? 'text-base' : 'text-lg'
+                                            } font-black uppercase leading-tight`}
+                                        >
+                                            {currentFields.recipientName || 'Sin nombre registrado'}
                                         </p>
 
                                         <div className="mt-1.5 space-y-0.5 text-xs font-bold">
-                                            {order.rut && <p>RUT: {order.rut}</p>}
-                                            {phone && <p>TEL: {phone}</p>}
-                                            {!spec.compact && email && <p className="break-all">EMAIL: {email}</p>}
+                                            {currentOrder.rut && <p>RUT: {currentOrder.rut}</p>}
+                                            {currentFields.phone && <p>TEL: {currentFields.phone}</p>}
+                                            {!spec.compact && currentFields.email && (
+                                                <p className="break-all">EMAIL: {currentFields.email}</p>
+                                            )}
                                         </div>
 
                                         <div className="mt-2 pt-2 border-t border-black">
                                             <p className="text-[9px] font-black uppercase tracking-wider">
                                                 DIRECCIÓN DE ENTREGA
                                             </p>
-                                            <p className={`${spec.compact ? 'text-sm' : 'text-base'} font-black leading-tight mt-0.5`}>
-                                                {addressLine}
+                                            <p
+                                                className={`${
+                                                    spec.compact ? 'text-sm' : 'text-base'
+                                                } font-black leading-tight mt-0.5`}
+                                            >
+                                                {currentFields.addressLine}
                                             </p>
-                                            <p className={`${spec.compact ? 'text-sm' : 'text-base'} font-black uppercase leading-tight mt-1`}>
-                                                {cityStateLine}
+                                            <p
+                                                className={`${
+                                                    spec.compact ? 'text-sm' : 'text-base'
+                                                } font-black uppercase leading-tight mt-1`}
+                                            >
+                                                {currentFields.cityStateLine}
                                             </p>
                                         </div>
 
-                                        {extraNote.trim() && (
+                                        {currentFields.resolvedNote.trim() && (
                                             <div className="mt-2 pt-1.5 border-t border-black text-xs font-bold">
-                                                NOTA: {extraNote.trim()}
+                                                NOTA: {currentFields.resolvedNote.trim()}
                                             </div>
                                         )}
                                     </div>
 
-                                    {showProducts && order.line_items.length > 0 && (
+                                    {showProducts && currentOrder.line_items.length > 0 && (
                                         <div className="border border-black p-2 mb-2 text-[11px]">
                                             <div className="flex justify-between font-black uppercase text-[10px] border-b border-black pb-1 mb-1">
                                                 <span>
-                                                    CONTENIDO ({totalUnits} {totalUnits === 1 ? 'PAR' : 'PARES'})
+                                                    CONTENIDO ({currentFields.totalUnits}{' '}
+                                                    {currentFields.totalUnits === 1 ? 'PAR' : 'PARES'})
                                                 </span>
                                                 <span>CANT.</span>
                                             </div>
                                             <ul className="space-y-0.5">
-                                                {order.line_items.map((item) => (
-                                                    <li key={item.id} className="flex justify-between gap-2 font-bold leading-tight">
+                                                {currentOrder.line_items.map((item) => (
+                                                    <li
+                                                        key={item.id}
+                                                        className="flex justify-between gap-2 font-bold leading-tight"
+                                                    >
                                                         <span>
                                                             {item.name}
                                                             {item.sku ? ` [${item.sku}]` : ''}
                                                         </span>
-                                                        <span className="font-black whitespace-nowrap">×{item.quantity}</span>
+                                                        <span className="font-black whitespace-nowrap">
+                                                            ×{item.quantity}
+                                                        </span>
                                                     </li>
                                                 ))}
                                             </ul>

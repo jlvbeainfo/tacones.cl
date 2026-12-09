@@ -1,3 +1,5 @@
+import { revalidatePath } from 'next/cache';
+
 export interface CajaOrderAddress {
     first_name: string;
     last_name: string;
@@ -42,10 +44,18 @@ export interface CajaOrder {
     customer_note: string;
     rut: string;
     courier: string;
+    source: 'caja' | 'web';
     billing: CajaOrderAddress;
     shipping: CajaOrderAddress;
     line_items: CajaOrderLineItem[];
     shipping_lines: CajaShippingLine[];
+}
+
+export interface CajaCategory {
+    id: number;
+    name: string;
+    slug: string;
+    count: number;
 }
 
 export interface CajaProductItem {
@@ -54,20 +64,31 @@ export interface CajaProductItem {
     slug: string;
     sku: string;
     type: string;
+    status: string;
     price: string;
+    regular_price: string;
+    sale_price: string;
+    on_sale: boolean;
+    manage_stock: boolean;
     stock_status: string;
     stock_quantity: number | null;
     purchasable: boolean;
+    description: string;
     image: string;
+    images: { id?: number; src: string; alt?: string }[];
+    categories: { id: number; name: string; slug: string }[];
     variations: number[];
-    attributes: { name: string; slug: string; options: string[] }[];
+    attributes: { id?: number; name: string; slug?: string; position?: number; visible?: boolean; variation?: boolean; options: string[] }[];
 }
 
 export interface CajaVariationItem {
     id: number;
     sku: string;
     price: string;
+    regular_price: string;
+    sale_price: string;
     purchasable: boolean;
+    manage_stock: boolean;
     stock_status: string;
     stock_quantity: number | null;
     size: string;
@@ -99,6 +120,61 @@ export interface CreateCajaOrderPayload {
     };
 }
 
+export interface CreateCajaProductInput {
+    name: string;
+    sku?: string;
+    type: 'simple' | 'variable';
+    status: 'publish' | 'draft';
+    regular_price: string;
+    sale_price?: string;
+    description?: string;
+    categoryIds: number[];
+    imageUrls?: string[];
+    manage_stock?: boolean;
+    stock_quantity?: number | null;
+    stock_status?: 'instock' | 'outofstock';
+    color?: string;
+    sizes?: string[];
+    initialStockPerSize?: number;
+}
+
+export interface UpdateCajaProductInput {
+    name?: string;
+    sku?: string;
+    status?: 'publish' | 'draft' | 'private';
+    regular_price?: string;
+    sale_price?: string;
+    description?: string;
+    categoryIds?: number[];
+    imageUrls?: string[];
+    manage_stock?: boolean;
+    stock_quantity?: number | null;
+    stock_status?: 'instock' | 'outofstock';
+}
+
+export interface VariationBatchInput {
+    create?: {
+        color?: string;
+        size: string;
+        sku?: string;
+        regular_price: string;
+        sale_price?: string;
+        manage_stock: boolean;
+        stock_quantity: number | null;
+        stock_status: 'instock' | 'outofstock';
+    }[];
+    update?: {
+        id: number;
+        sku?: string;
+        regular_price?: string;
+        sale_price?: string;
+        manage_stock?: boolean;
+        stock_quantity?: number | null;
+        stock_status?: 'instock' | 'outofstock';
+    }[];
+    delete?: number[];
+}
+
 function getApiUrl(): string {
     return (process.env.WOOCOMMERCE_API_URL || '').replace(/\/$/, '');
 }
@@ -120,6 +196,15 @@ function maskImageUrl(url: string): string {
     return url.split(`${wpOrigin}/wp-content/`).join('/wp-content/');
 }
 
+function unmaskImageUrl(url: string): string {
+    const wpOrigin = getWpOrigin();
+    if (!url) return '';
+    if (url.startsWith('/wp-content/') && wpOrigin) {
+        return `${wpOrigin}${url}`;
+    }
+    return url;
+}
+
 function getReadAuthHeader(): string | null {
     const key = process.env.WOOCOMMERCE_POS_CONSUMER_KEY?.trim() || process.env.WOOCOMMERCE_CONSUMER_KEY?.trim();
     const secret =
@@ -139,10 +224,25 @@ export function hasWriteCredentials(): boolean {
     return Boolean(getWriteAuthHeader());
 }
 
+export function revalidateStorefrontCatalog(slug?: string): void {
+    try {
+        revalidatePath('/', 'layout');
+        revalidatePath('/', 'page');
+        revalidatePath('/producto/[slug]', 'page');
+        if (slug && /^[a-z0-9-]+$/i.test(slug)) {
+            revalidatePath(`/producto/${slug}`);
+        }
+    } catch {
+        // Ignorar si se ejecuta fuera del ciclo de request de Next.js
+    }
+}
+
 function extractMeta(metaData: { key: string; value: unknown }[] | undefined, keys: string[]): string {
     if (!Array.isArray(metaData)) return '';
     for (const key of keys) {
-        const found = metaData.find((m) => m.key === key && m.value !== null && m.value !== undefined && String(m.value).trim() !== '');
+        const found = metaData.find(
+            (m) => m.key === key && m.value !== null && m.value !== undefined && String(m.value).trim() !== ''
+        );
         if (found) return String(found.value).trim();
     }
     return '';
@@ -168,6 +268,7 @@ interface RawWcOrder {
 function normalizeOrder(raw: RawWcOrder): CajaOrder {
     const shippingTitle = raw.shipping_lines?.[0]?.method_title || '';
     const courierMeta = extractMeta(raw.meta_data, ['_tacones_courier', 'courier']);
+    const cajaSource = extractMeta(raw.meta_data, ['_tacones_caja_source']);
     return {
         id: raw.id,
         number: raw.number || String(raw.id),
@@ -180,6 +281,7 @@ function normalizeOrder(raw: RawWcOrder): CajaOrder {
         customer_note: raw.customer_note || '',
         rut: extractMeta(raw.meta_data, ['_billing_rut', 'RUT', 'billing_rut']),
         courier: courierMeta || shippingTitle,
+        source: cajaSource === 'pos_web' ? 'caja' : 'web',
         billing: raw.billing,
         shipping: raw.shipping,
         line_items: Array.isArray(raw.line_items) ? raw.line_items : [],
@@ -187,12 +289,77 @@ function normalizeOrder(raw: RawWcOrder): CajaOrder {
     };
 }
 
-export async function listCajaProducts(search?: string): Promise<CajaProductItem[]> {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function normalizeProduct(p: any): CajaProductItem {
+    const images = Array.isArray(p.images)
+        ? p.images.map((img: { id?: number; src?: string; alt?: string }) => ({
+              id: img.id,
+              src: img.src ? maskImageUrl(img.src) : '',
+              alt: img.alt || '',
+          }))
+        : [];
+
+    return {
+        id: p.id,
+        name: p.name || '',
+        slug: p.slug || '',
+        sku: p.sku || '',
+        type: p.type || 'simple',
+        status: p.status || 'publish',
+        price: p.price || '0',
+        regular_price: p.regular_price || p.price || '',
+        sale_price: p.sale_price || '',
+        on_sale: Boolean(p.on_sale),
+        manage_stock: Boolean(p.manage_stock),
+        stock_status: p.stock_status || 'outofstock',
+        stock_quantity: typeof p.stock_quantity === 'number' ? p.stock_quantity : null,
+        purchasable: Boolean(p.purchasable),
+        description: p.description || '',
+        image: images[0]?.src || '',
+        images,
+        categories: Array.isArray(p.categories) ? p.categories : [],
+        variations: Array.isArray(p.variations) ? p.variations : [],
+        attributes: Array.isArray(p.attributes) ? p.attributes : [],
+    };
+}
+
+export async function listCajaCategories(): Promise<CajaCategory[]> {
     const apiUrl = getApiUrl();
     const auth = getReadAuthHeader();
     if (!apiUrl || !auth) return [];
 
-    const params = new URLSearchParams({ per_page: '100', status: 'publish', page: '1' });
+    const res = await fetch(`${apiUrl}/products/categories?per_page=100&hide_empty=false`, {
+        headers: { Authorization: auth, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    if (!Array.isArray(data)) return [];
+
+    const excluded = new Set(['uncategorized', 'sin-categorizar']);
+    return data
+        .filter((c: CajaCategory) => !excluded.has(c.slug))
+        .map((c: CajaCategory) => ({
+            id: c.id,
+            name: c.name,
+            slug: c.slug,
+            count: c.count || 0,
+        }));
+}
+
+export async function listCajaProducts(
+    search?: string,
+    options?: { includeDrafts?: boolean }
+): Promise<CajaProductItem[]> {
+    const apiUrl = getApiUrl();
+    const auth = getReadAuthHeader();
+    if (!apiUrl || !auth) return [];
+
+    const params = new URLSearchParams({
+        per_page: '100',
+        status: options?.includeDrafts ? 'any' : 'publish',
+        page: '1',
+    });
     if (search?.trim()) {
         params.set('search', search.trim());
     }
@@ -227,20 +394,7 @@ export async function listCajaProducts(search?: string): Promise<CajaProductItem
         rawAll = [firstPage, ...rest].flat();
     }
 
-    return rawAll.map((p) => ({
-        id: p.id,
-        name: p.name || '',
-        slug: p.slug || '',
-        sku: p.sku || '',
-        type: p.type || 'simple',
-        price: p.price || '0',
-        stock_status: p.stock_status || 'outofstock',
-        stock_quantity: typeof p.stock_quantity === 'number' ? p.stock_quantity : null,
-        purchasable: Boolean(p.purchasable),
-        image: p.images?.[0]?.src ? maskImageUrl(p.images[0].src) : '',
-        variations: Array.isArray(p.variations) ? p.variations : [],
-        attributes: Array.isArray(p.attributes) ? p.attributes : [],
-    }));
+    return rawAll.map(normalizeProduct);
 }
 
 export async function getCajaVariations(productId: number): Promise<CajaVariationItem[]> {
@@ -248,7 +402,7 @@ export async function getCajaVariations(productId: number): Promise<CajaVariatio
     const auth = getReadAuthHeader();
     if (!apiUrl || !auth) return [];
 
-    const res = await fetch(`${apiUrl}/products/${productId}/variations?per_page=50`, {
+    const res = await fetch(`${apiUrl}/products/${productId}/variations?per_page=100`, {
         headers: { Authorization: auth, 'Content-Type': 'application/json' },
         cache: 'no-store',
     });
@@ -267,7 +421,10 @@ export async function getCajaVariations(productId: number): Promise<CajaVariatio
             id: v.id,
             sku: v.sku || '',
             price: v.price || '0',
+            regular_price: v.regular_price || v.price || '',
+            sale_price: v.sale_price || '',
             purchasable: Boolean(v.purchasable),
+            manage_stock: Boolean(v.manage_stock),
             stock_status: v.stock_status || 'outofstock',
             stock_quantity: typeof v.stock_quantity === 'number' ? v.stock_quantity : null,
             size,
@@ -276,28 +433,408 @@ export async function getCajaVariations(productId: number): Promise<CajaVariatio
     });
 }
 
-export async function listCajaOrders(options?: { search?: string; status?: string; perPage?: number }): Promise<CajaOrder[]> {
+export async function createCajaProduct(
+    input: CreateCajaProductInput
+): Promise<{ product?: CajaProductItem; error?: string; status: number }> {
+    const apiUrl = getApiUrl();
+    const auth = getWriteAuthHeader();
+    if (!apiUrl) return { error: 'WOOCOMMERCE_API_URL no está configurada.', status: 500 };
+    if (!auth) {
+        return {
+            error: 'Falta configurar WOOCOMMERCE_POS_CONSUMER_KEY y WOOCOMMERCE_POS_CONSUMER_SECRET (Lectura/Escritura).',
+            status: 500,
+        };
+    }
+
+    const sizes = (input.sizes || []).map((s) => s.trim()).filter(Boolean);
+    const color = (input.color || '').trim();
+    const isVariable = input.type === 'variable' && sizes.length > 0;
+
+    const attributes = [];
+    if (isVariable) {
+        if (color) {
+            attributes.push({
+                name: 'COLOR',
+                position: 0,
+                visible: true,
+                variation: true,
+                options: [color],
+            });
+        }
+        attributes.push({
+            name: 'TALLA',
+            position: color ? 1 : 0,
+            visible: true,
+            variation: true,
+            options: sizes,
+        });
+    }
+
+    const images = (input.imageUrls || [])
+        .map((u) => unmaskImageUrl(u.trim()))
+        .filter((u) => /^https?:\/\//i.test(u))
+        .map((src) => ({ src }));
+
+    const body: Record<string, unknown> = {
+        name: input.name.trim(),
+        type: isVariable ? 'variable' : 'simple',
+        status: input.status || 'publish',
+        sku: input.sku?.trim() || '',
+        description: input.description || '',
+        categories: input.categoryIds.map((id) => ({ id })),
+        ...(images.length > 0 ? { images } : {}),
+        ...(isVariable
+            ? { attributes }
+            : {
+                  regular_price: String(Math.max(0, Math.round(Number(input.regular_price) || 0))),
+                  sale_price:
+                      input.sale_price && Number(input.sale_price) > 0
+                          ? String(Math.round(Number(input.sale_price)))
+                          : '',
+                  manage_stock: Boolean(input.manage_stock),
+                  ...(input.manage_stock
+                      ? { stock_quantity: Math.max(0, Math.round(Number(input.stock_quantity) || 0)) }
+                      : { stock_status: input.stock_status || 'instock' }),
+              }),
+    };
+
+    const res = await fetch(`${apiUrl}/products`, {
+        method: 'POST',
+        headers: { Authorization: auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        cache: 'no-store',
+    });
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.id) {
+        return { error: data?.message || `Error WooCommerce (${res.status})`, status: res.status };
+    }
+
+    if (isVariable) {
+        const regPrice = String(Math.max(0, Math.round(Number(input.regular_price) || 0)));
+        const salePrice =
+            input.sale_price && Number(input.sale_price) > 0 ? String(Math.round(Number(input.sale_price))) : '';
+        const defaultQty = Math.max(0, Math.round(Number(input.initialStockPerSize ?? 1)));
+
+        const createPayload = sizes.map((size) => ({
+            regular_price: regPrice,
+            sale_price: salePrice,
+            manage_stock: true,
+            stock_quantity: defaultQty,
+            stock_status: defaultQty > 0 ? 'instock' : 'outofstock',
+            sku: input.sku?.trim() ? `${input.sku.trim()}-${size}` : '',
+            attributes: [
+                ...(color ? [{ name: 'COLOR', option: color }] : []),
+                { name: 'TALLA', option: size },
+            ],
+        }));
+
+        await fetch(`${apiUrl}/products/${data.id}/variations/batch`, {
+            method: 'POST',
+            headers: { Authorization: auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ create: createPayload }),
+            cache: 'no-store',
+        });
+
+        // Releer producto actualizado para incluir IDs de variaciones creadas
+        const refreshed = await fetch(`${apiUrl}/products/${data.id}`, {
+            headers: { Authorization: auth, 'Content-Type': 'application/json' },
+            cache: 'no-store',
+        });
+        const refreshedData = refreshed.ok ? await refreshed.json() : data;
+        revalidateStorefrontCatalog(refreshedData?.slug);
+        return { product: normalizeProduct(refreshedData), status: 201 };
+    }
+
+    revalidateStorefrontCatalog(data?.slug);
+    return { product: normalizeProduct(data), status: 201 };
+}
+
+export async function updateCajaProduct(
+    productId: number,
+    input: UpdateCajaProductInput
+): Promise<{ product?: CajaProductItem; error?: string; status: number }> {
+    const apiUrl = getApiUrl();
+    const auth = getWriteAuthHeader();
+    if (!apiUrl) return { error: 'WOOCOMMERCE_API_URL no está configurada.', status: 500 };
+    if (!auth) {
+        return {
+            error: 'Falta configurar WOOCOMMERCE_POS_CONSUMER_KEY y WOOCOMMERCE_POS_CONSUMER_SECRET (Lectura/Escritura).',
+            status: 500,
+        };
+    }
+
+    const body: Record<string, unknown> = {};
+    if (input.name !== undefined) body.name = input.name.trim();
+    if (input.sku !== undefined) body.sku = input.sku.trim();
+    if (input.status !== undefined) body.status = input.status;
+    if (input.description !== undefined) body.description = input.description;
+    if (input.regular_price !== undefined) {
+        body.regular_price = input.regular_price === '' ? '' : String(Math.max(0, Math.round(Number(input.regular_price) || 0)));
+    }
+    if (input.sale_price !== undefined) {
+        body.sale_price =
+            input.sale_price !== '' && Number(input.sale_price) > 0
+                ? String(Math.round(Number(input.sale_price)))
+                : '';
+    }
+    if (input.categoryIds !== undefined) {
+        body.categories = input.categoryIds.map((id) => ({ id }));
+    }
+    if (input.imageUrls !== undefined) {
+        body.images = input.imageUrls
+            .map((u) => unmaskImageUrl(u.trim()))
+            .filter((u) => /^https?:\/\//i.test(u))
+            .map((src) => ({ src }));
+    }
+    if (input.manage_stock !== undefined) {
+        body.manage_stock = input.manage_stock;
+        if (input.manage_stock) {
+            const qty = Math.max(0, Math.round(Number(input.stock_quantity) || 0));
+            body.stock_quantity = qty;
+            body.stock_status = qty > 0 ? 'instock' : 'outofstock';
+        } else if (input.stock_status) {
+            body.stock_status = input.stock_status;
+        }
+    } else if (input.stock_status !== undefined) {
+        body.stock_status = input.stock_status;
+    }
+
+    const res = await fetch(`${apiUrl}/products/${productId}`, {
+        method: 'PUT',
+        headers: { Authorization: auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        cache: 'no-store',
+    });
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.id) {
+        return { error: data?.message || `Error WooCommerce (${res.status})`, status: res.status };
+    }
+
+    revalidateStorefrontCatalog(data?.slug);
+    return { product: normalizeProduct(data), status: 200 };
+}
+
+export async function deleteCajaProduct(productId: number): Promise<{ deleted?: boolean; error?: string; status: number }> {
+    const apiUrl = getApiUrl();
+    const auth = getWriteAuthHeader();
+    if (!apiUrl) return { error: 'WOOCOMMERCE_API_URL no está configurada.', status: 500 };
+    if (!auth) {
+        return {
+            error: 'Falta configurar WOOCOMMERCE_POS_CONSUMER_KEY y WOOCOMMERCE_POS_CONSUMER_SECRET (Lectura/Escritura).',
+            status: 500,
+        };
+    }
+
+    const res = await fetch(`${apiUrl}/products/${productId}`, {
+        method: 'DELETE',
+        headers: { Authorization: auth, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+    });
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+        return { error: data?.message || `Error WooCommerce (${res.status})`, status: res.status };
+    }
+
+    revalidateStorefrontCatalog(data?.slug);
+    return { deleted: true, status: 200 };
+}
+
+export async function batchUpdateCajaVariations(
+    productId: number,
+    input: VariationBatchInput
+): Promise<{ variations?: CajaVariationItem[]; error?: string; status: number }> {
+    const apiUrl = getApiUrl();
+    const auth = getWriteAuthHeader();
+    if (!apiUrl) return { error: 'WOOCOMMERCE_API_URL no está configurada.', status: 500 };
+    if (!auth) {
+        return {
+            error: 'Falta configurar WOOCOMMERCE_POS_CONSUMER_KEY y WOOCOMMERCE_POS_CONSUMER_SECRET (Lectura/Escritura).',
+            status: 500,
+        };
+    }
+
+    // Si se están creando nuevas tallas/colores, asegurar que existan en los atributos del producto padre
+    let parentSlug = '';
+    const parentRes = await fetch(`${apiUrl}/products/${productId}`, {
+        headers: { Authorization: auth, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+    });
+    if (parentRes.ok) {
+        const parent = await parentRes.json();
+        parentSlug = parent?.slug || '';
+
+        if (Array.isArray(input.create) && input.create.length > 0) {
+            const existingAttrs: {
+                id?: number;
+                name: string;
+                position?: number;
+                visible?: boolean;
+                variation?: boolean;
+                options: string[];
+            }[] = Array.isArray(parent.attributes) ? [...parent.attributes] : [];
+
+            const addOption = (attrName: string, optionVal: string) => {
+                const clean = optionVal.trim();
+                if (!clean) return;
+                const found = existingAttrs.find((a) => a.name.toUpperCase() === attrName.toUpperCase());
+                if (found) {
+                    if (!found.options.includes(clean)) {
+                        found.options = [...found.options, clean];
+                    }
+                    found.variation = true;
+                    found.visible = true;
+                } else {
+                    existingAttrs.push({
+                        name: attrName,
+                        position: existingAttrs.length,
+                        visible: true,
+                        variation: true,
+                        options: [clean],
+                    });
+                }
+            };
+
+            for (const c of input.create) {
+                if (c.color) addOption('COLOR', c.color);
+                if (c.size) addOption('TALLA', c.size);
+            }
+
+            await fetch(`${apiUrl}/products/${productId}`, {
+                method: 'PUT',
+                headers: { Authorization: auth, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ type: 'variable', attributes: existingAttrs }),
+                cache: 'no-store',
+            });
+        }
+    }
+
+    const batchBody: Record<string, unknown> = {};
+    if (Array.isArray(input.create) && input.create.length > 0) {
+        batchBody.create = input.create.map((c) => {
+            const qty = c.manage_stock ? Math.max(0, Math.round(Number(c.stock_quantity) || 0)) : null;
+            return {
+                sku: c.sku?.trim() || '',
+                regular_price: String(Math.max(0, Math.round(Number(c.regular_price) || 0))),
+                sale_price: c.sale_price && Number(c.sale_price) > 0 ? String(Math.round(Number(c.sale_price))) : '',
+                manage_stock: c.manage_stock,
+                ...(c.manage_stock
+                    ? { stock_quantity: qty, stock_status: (qty || 0) > 0 ? 'instock' : 'outofstock' }
+                    : { stock_status: c.stock_status }),
+                attributes: [
+                    ...(c.color?.trim() ? [{ name: 'COLOR', option: c.color.trim() }] : []),
+                    { name: 'TALLA', option: c.size.trim() },
+                ],
+            };
+        });
+    }
+
+    if (Array.isArray(input.update) && input.update.length > 0) {
+        batchBody.update = input.update.map((u) => {
+            const payload: Record<string, unknown> = { id: u.id };
+            if (u.sku !== undefined) payload.sku = u.sku.trim();
+            if (u.regular_price !== undefined) {
+                payload.regular_price =
+                    u.regular_price === '' ? '' : String(Math.max(0, Math.round(Number(u.regular_price) || 0)));
+            }
+            if (u.sale_price !== undefined) {
+                payload.sale_price =
+                    u.sale_price !== '' && Number(u.sale_price) > 0 ? String(Math.round(Number(u.sale_price))) : '';
+            }
+            if (u.manage_stock !== undefined) {
+                payload.manage_stock = u.manage_stock;
+                if (u.manage_stock) {
+                    const qty = Math.max(0, Math.round(Number(u.stock_quantity) || 0));
+                    payload.stock_quantity = qty;
+                    payload.stock_status = qty > 0 ? 'instock' : 'outofstock';
+                } else if (u.stock_status) {
+                    payload.stock_status = u.stock_status;
+                }
+            } else if (u.stock_status !== undefined) {
+                payload.stock_status = u.stock_status;
+            }
+            return payload;
+        });
+    }
+
+    if (Array.isArray(input.delete) && input.delete.length > 0) {
+        batchBody.delete = input.delete;
+    }
+
+    const res = await fetch(`${apiUrl}/products/${productId}/variations/batch`, {
+        method: 'POST',
+        headers: { Authorization: auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify(batchBody),
+        cache: 'no-store',
+    });
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+        return { error: data?.message || `Error WooCommerce (${res.status})`, status: res.status };
+    }
+
+    revalidateStorefrontCatalog(parentSlug);
+    const updatedVariations = await getCajaVariations(productId);
+    return { variations: updatedVariations, status: 200 };
+}
+
+export async function listCajaOrders(options?: {
+    search?: string;
+    status?: string;
+    perPage?: number;
+    after?: string;
+    before?: string;
+    allPages?: boolean;
+}): Promise<CajaOrder[]> {
     const apiUrl = getApiUrl();
     const auth = getReadAuthHeader();
     if (!apiUrl || !auth) return [];
 
     const params = new URLSearchParams({
-        per_page: String(options?.perPage || 30),
+        per_page: String(options?.perPage || 50),
         orderby: 'date',
         order: 'desc',
+        page: '1',
     });
     if (options?.search?.trim()) params.set('search', options.search.trim());
     if (options?.status && options.status !== 'any') params.set('status', options.status);
+    if (options?.after) params.set('after', options.after);
+    if (options?.before) params.set('before', options.before);
 
-    const res = await fetch(`${apiUrl}/orders?${params.toString()}`, {
+    const firstRes = await fetch(`${apiUrl}/orders?${params.toString()}`, {
         headers: { Authorization: auth, 'Content-Type': 'application/json' },
         cache: 'no-store',
     });
-    if (!res.ok) return [];
+    if (!firstRes.ok) return [];
 
-    const data = await res.json();
-    if (!Array.isArray(data)) return [];
-    return data.map(normalizeOrder);
+    const firstPage = await firstRes.json();
+    if (!Array.isArray(firstPage)) return [];
+
+    let rawAll: RawWcOrder[] = firstPage;
+    if (options?.allPages) {
+        const totalPages = Math.min(10, Math.max(1, parseInt(firstRes.headers.get('x-wp-totalpages') || '1', 10) || 1));
+        if (totalPages > 1) {
+            const rest = await Promise.all(
+                Array.from({ length: totalPages - 1 }, (_, i) => {
+                    const pageParams = new URLSearchParams(params);
+                    pageParams.set('page', String(i + 2));
+                    return fetch(`${apiUrl}/orders?${pageParams.toString()}`, {
+                        headers: { Authorization: auth, 'Content-Type': 'application/json' },
+                        cache: 'no-store',
+                    }).then(async (r) => {
+                        if (!r.ok) return [] as RawWcOrder[];
+                        const d = await r.json();
+                        return Array.isArray(d) ? (d as RawWcOrder[]) : [];
+                    });
+                })
+            );
+            rawAll = [firstPage, ...rest].flat();
+        }
+    }
+
+    return rawAll.map(normalizeOrder);
 }
 
 export async function getCajaOrderById(orderId: number): Promise<CajaOrder | null> {
@@ -313,6 +850,38 @@ export async function getCajaOrderById(orderId: number): Promise<CajaOrder | nul
 
     const data = await res.json();
     return data?.id ? normalizeOrder(data) : null;
+}
+
+export async function updateCajaOrderStatus(
+    orderId: number,
+    newStatus: 'processing' | 'completed' | 'cancelled' | 'on-hold'
+): Promise<{ order?: CajaOrder; error?: string; status: number }> {
+    const apiUrl = getApiUrl();
+    const auth = getWriteAuthHeader();
+    if (!apiUrl) return { error: 'WOOCOMMERCE_API_URL no está configurada.', status: 500 };
+    if (!auth) {
+        return {
+            error: 'Falta configurar WOOCOMMERCE_POS_CONSUMER_KEY y WOOCOMMERCE_POS_CONSUMER_SECRET (Lectura/Escritura).',
+            status: 500,
+        };
+    }
+
+    const res = await fetch(`${apiUrl}/orders/${orderId}`, {
+        method: 'PUT',
+        headers: { Authorization: auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: newStatus }),
+        cache: 'no-store',
+    });
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.id) {
+        return { error: data?.message || `Error WooCommerce (${res.status})`, status: res.status };
+    }
+
+    if (newStatus === 'cancelled') {
+        revalidateStorefrontCatalog();
+    }
+    return { order: normalizeOrder(data), status: 200 };
 }
 
 export async function createCajaOrder(
@@ -410,5 +979,6 @@ export async function createCajaOrder(
         return { error: msg, status: res.status };
     }
 
+    revalidateStorefrontCatalog();
     return { order: normalizeOrder(data), status: 201 };
 }
