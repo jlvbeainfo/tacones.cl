@@ -129,6 +129,11 @@ export function ShippingLabelModal({
     const currentOrder = orders[safeIndex];
 
     const [preset, setPreset] = useState<LabelPreset>('100x150');
+    const [topOffsetMm, setTopOffsetMm] = useState<number>(() => {
+        if (typeof window === 'undefined') return 0;
+        const saved = Number(window.localStorage.getItem('tacones_xp420b_top_offset_mm'));
+        return Number.isFinite(saved) ? Math.max(-10, Math.min(20, saved)) : 0;
+    });
     const [showProducts, setShowProducts] = useState(true);
     const [courierOverride, setCourierOverride] = useState<string>(
         isBatch ? '' : currentOrder?.courier || 'Despacho Propio'
@@ -153,9 +158,22 @@ export function ShippingLabelModal({
         isBatch ? null : singleNote
     );
 
+    const handleTopOffsetChange = (next: number) => {
+        const clamped = Math.max(-10, Math.min(20, next));
+        setTopOffsetMm(clamped);
+        if (typeof window !== 'undefined') {
+            window.localStorage.setItem('tacones_xp420b_top_offset_mm', String(clamped));
+        }
+    };
+
     const handlePrint = () => {
         const isThermal = preset !== 'half-letter';
         const pageSizeCss = isThermal ? `${spec.widthMm}mm ${spec.heightMm}mm` : 'letter portrait';
+        // Restar 2mm evita que el redondeo sub-píxel de Chrome genere una 2ª etiqueta en blanco
+        const printableHeightMm = isThermal ? spec.heightMm - 2 : spec.heightMm;
+        const basePadTop = (spec.compact ? 3 : 4.5) + topOffsetMm;
+        const safePadTop = Math.max(0.5, basePadTop);
+        const safePadBottom = Math.max(2, (spec.compact ? 3 : 4) - Math.max(0, topOffsetMm));
 
         const labelsHtml = orders
             .map((ord) => {
@@ -268,14 +286,17 @@ export function ShippingLabelModal({
   }
   .label {
     width: ${spec.widthMm}mm;
-    height: ${spec.heightMm}mm;
-    padding: ${spec.compact ? '2.5mm' : '3.5mm'};
+    height: ${printableHeightMm}mm;
+    max-height: ${printableHeightMm}mm;
+    padding: ${safePadTop}mm ${spec.compact ? '2.8mm' : '3.5mm'} ${safePadBottom}mm ${spec.compact ? '2.8mm' : '3.5mm'};
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     overflow: hidden;
     background: #ffffff;
     color: #000000;
+    page-break-inside: avoid;
+    break-inside: avoid;
     page-break-after: always;
     break-after: page;
   }
@@ -636,6 +657,40 @@ ${labelsHtml}
                                 />
                             </div>
                         )}
+
+                        <div>
+                            <label className="block text-xs font-bold uppercase text-gray-700 mb-1">
+                                Ajuste vertical XP-420B ({topOffsetMm >= 0 ? `+${topOffsetMm}` : topOffsetMm} mm)
+                            </label>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => handleTopOffsetChange(topOffsetMm - 1)}
+                                    className="px-2.5 py-1 border border-gray-300 rounded text-xs font-bold hover:bg-gray-50"
+                                >
+                                    −1 mm
+                                </button>
+                                <input
+                                    type="range"
+                                    min={-10}
+                                    max={20}
+                                    step={1}
+                                    value={topOffsetMm}
+                                    onChange={(e) => handleTopOffsetChange(Number(e.target.value))}
+                                    className="flex-1 accent-pink-600"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => handleTopOffsetChange(topOffsetMm + 1)}
+                                    className="px-2.5 py-1 border border-gray-300 rounded text-xs font-bold hover:bg-gray-50"
+                                >
+                                    +1 mm
+                                </button>
+                            </div>
+                            <p className="text-[10px] text-gray-500 mt-1">
+                                Si se corta arriba, sube +mm; se guarda automáticamente en este PC.
+                            </p>
+                        </div>
 
                         <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer pt-1">
                             <input
