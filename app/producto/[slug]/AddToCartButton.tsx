@@ -4,6 +4,38 @@ import { useCart } from '@/context/CartContext';
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 
+function normalizeAttrKey(value?: string): string {
+    return (value || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim();
+}
+
+function isColorAttribute(a: { name?: string; slug?: string }): boolean {
+    const name = normalizeAttrKey(a.name);
+    const slug = normalizeAttrKey(a.slug);
+    return name === 'color' || name === 'colores' || slug === 'color' || slug === 'pa_color';
+}
+
+function isSizeAttribute(a: { name?: string; slug?: string }): boolean {
+    const name = normalizeAttrKey(a.name);
+    const slug = normalizeAttrKey(a.slug);
+    return (
+        name === 'talla' ||
+        name === 'tallas' ||
+        name === 'numero' ||
+        name === 'numeros' ||
+        name === 'size' ||
+        slug === 'talla' ||
+        slug === 'pa_talla' ||
+        slug === 'numero' ||
+        slug === 'pa_numero' ||
+        slug === 'size' ||
+        slug === 'pa_size'
+    );
+}
+
 export function AddToCartButton({ shoe, variations = [] }: { shoe: Shoe; variations?: ShoeVariation[] }) {
     const { addToCart } = useCart();
     const router = useRouter();
@@ -11,20 +43,12 @@ export function AddToCartButton({ shoe, variations = [] }: { shoe: Shoe; variati
     const [quantity, setQuantity] = useState(1);
     const [activeTab, setActiveTab] = useState<'description' | 'additional'>('description');
 
-    const colorAttr = shoe.attributes?.find(
-        (a) => a.name.toUpperCase() === 'COLOR' || a.slug.toLowerCase() === 'color'
-    );
-    const sizeAttr = shoe.attributes?.find(
-        (a) => a.name.toUpperCase() === 'TALLA' || a.slug.toLowerCase() === 'talla'
-    );
+    const colorAttr = shoe.attributes?.find(isColorAttribute);
+    const sizeAttr = shoe.attributes?.find(isSizeAttribute);
 
     const parsedVariations = variations.map((v) => {
-        const vSize = v.attributes.find(
-            (a) => a.name.toUpperCase() === 'TALLA' || a.slug.toLowerCase() === 'talla'
-        )?.option;
-        const vColor = v.attributes.find(
-            (a) => a.name.toUpperCase() === 'COLOR' || a.slug.toLowerCase() === 'color'
-        )?.option;
+        const vSize = v.attributes.find(isSizeAttribute)?.option;
+        const vColor = v.attributes.find(isColorAttribute)?.option;
         return {
             ...v,
             size: vSize || String(v.id),

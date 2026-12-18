@@ -397,6 +397,38 @@ export async function listCajaProducts(
     return rawAll.map(normalizeProduct);
 }
 
+function normalizeAttrKey(value?: string): string {
+    return (value || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim();
+}
+
+function isColorAttribute(a: { name?: string; slug?: string }): boolean {
+    const name = normalizeAttrKey(a.name);
+    const slug = normalizeAttrKey(a.slug);
+    return name === 'color' || name === 'colores' || slug === 'color' || slug === 'pa_color';
+}
+
+function isSizeAttribute(a: { name?: string; slug?: string }): boolean {
+    const name = normalizeAttrKey(a.name);
+    const slug = normalizeAttrKey(a.slug);
+    return (
+        name === 'talla' ||
+        name === 'tallas' ||
+        name === 'numero' ||
+        name === 'numeros' ||
+        name === 'size' ||
+        slug === 'talla' ||
+        slug === 'pa_talla' ||
+        slug === 'numero' ||
+        slug === 'pa_numero' ||
+        slug === 'size' ||
+        slug === 'pa_size'
+    );
+}
+
 export async function getCajaVariations(productId: number): Promise<CajaVariationItem[]> {
     const apiUrl = getApiUrl();
     const auth = getReadAuthHeader();
@@ -413,10 +445,8 @@ export async function getCajaVariations(productId: number): Promise<CajaVariatio
 
     return data.map((v) => {
         const attrs: { name: string; slug: string; option: string }[] = Array.isArray(v.attributes) ? v.attributes : [];
-        const size =
-            attrs.find((a) => a.name?.toUpperCase() === 'TALLA' || a.slug?.toLowerCase() === 'talla')?.option || '';
-        const color =
-            attrs.find((a) => a.name?.toUpperCase() === 'COLOR' || a.slug?.toLowerCase() === 'color')?.option || '';
+        const size = attrs.find(isSizeAttribute)?.option || '';
+        const color = attrs.find(isColorAttribute)?.option || '';
         return {
             id: v.id,
             sku: v.sku || '',
@@ -657,7 +687,11 @@ export async function batchUpdateCajaVariations(
     }
 
     // Si se están creando nuevas tallas/colores, asegurar que existan en los atributos del producto padre
+    // (respetando si el producto usa atributo global "Número" / pa_numero o personalizado "TALLA")
     let parentSlug = '';
+    let sizeAttrDef: { id?: number; name: string } = { name: 'TALLA' };
+    let colorAttrDef: { id?: number; name: string } = { name: 'COLOR' };
+
     const parentRes = await fetch(`${apiUrl}/products/${productId}`, {
         headers: { Authorization: auth, 'Content-Type': 'application/json' },
         cache: 'no-store',
@@ -666,20 +700,38 @@ export async function batchUpdateCajaVariations(
         const parent = await parentRes.json();
         parentSlug = parent?.slug || '';
 
-        if (Array.isArray(input.create) && input.create.length > 0) {
-            const existingAttrs: {
-                id?: number;
-                name: string;
-                position?: number;
-                visible?: boolean;
-                variation?: boolean;
-                options: string[];
-            }[] = Array.isArray(parent.attributes) ? [...parent.attributes] : [];
+        const existingAttrs: {
+            id?: number;
+            name: string;
+            slug?: string;
+            position?: number;
+            visible?: boolean;
+            variation?: boolean;
+            options: string[];
+        }[] = Array.isArray(parent.attributes) ? [...parent.attributes] : [];
 
-            const addOption = (attrName: string, optionVal: string) => {
+        const existingSizeAttr = existingAttrs.find(isSizeAttribute);
+        if (existingSizeAttr) {
+            sizeAttrDef = existingSizeAttr.id
+                ? { id: existingSizeAttr.id, name: existingSizeAttr.name }
+                : { name: existingSizeAttr.name };
+        }
+        const existingColorAttr = existingAttrs.find(isColorAttribute);
+        if (existingColorAttr) {
+            colorAttrDef = existingColorAttr.id
+                ? { id: existingColorAttr.id, name: existingColorAttr.name }
+                : { name: existingColorAttr.name };
+        }
+
+        if (Array.isArray(input.create) && input.create.length > 0) {
+            const addOption = (
+                matcher: (a: { name?: string; slug?: string }) => boolean,
+                fallbackName: string,
+                optionVal: string
+            ) => {
                 const clean = optionVal.trim();
                 if (!clean) return;
-                const found = existingAttrs.find((a) => a.name.toUpperCase() === attrName.toUpperCase());
+                const found = existingAttrs.find(matcher);
                 if (found) {
                     if (!found.options.includes(clean)) {
                         found.options = [...found.options, clean];
@@ -688,7 +740,7 @@ export async function batchUpdateCajaVariations(
                     found.visible = true;
                 } else {
                     existingAttrs.push({
-                        name: attrName,
+                        name: fallbackName,
                         position: existingAttrs.length,
                         visible: true,
                         variation: true,
@@ -698,8 +750,8 @@ export async function batchUpdateCajaVariations(
             };
 
             for (const c of input.create) {
-                if (c.color) addOption('COLOR', c.color);
-                if (c.size) addOption('TALLA', c.size);
+                if (c.color) addOption(isColorAttribute, 'COLOR', c.color);
+                if (c.size) addOption(isSizeAttribute, 'TALLA', c.size);
             }
 
             await fetch(`${apiUrl}/products/${productId}`, {
@@ -724,8 +776,10 @@ export async function batchUpdateCajaVariations(
                     ? { stock_quantity: qty, stock_status: (qty || 0) > 0 ? 'instock' : 'outofstock' }
                     : { stock_status: c.stock_status }),
                 attributes: [
-                    ...(c.color?.trim() ? [{ name: 'COLOR', option: c.color.trim() }] : []),
-                    { name: 'TALLA', option: c.size.trim() },
+                    ...(c.color?.trim()
+                        ? [{ ...(colorAttrDef.id ? { id: colorAttrDef.id } : { name: colorAttrDef.name }), option: c.color.trim() }]
+                        : []),
+                    { ...(sizeAttrDef.id ? { id: sizeAttrDef.id } : { name: sizeAttrDef.name }), option: c.size.trim() },
                 ],
             };
         });
